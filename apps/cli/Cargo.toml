@@ -1,0 +1,23 @@
+[package]
+name = "surflux-cli"
+version = "0.1.0"
+resolver = "3"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+rayon = "1.8"
+nalgebra = "0.35"
+chrono = "0.4"
+strum = "0.28"
+
+# Local workspace crate links pointing to the libs directory
+lightweight-statemodel = { path = "../../libs/lightweight-statemodel" }
+state-array = { path = "../../libs/state-array" }
+geomorphic-analysis = { path = "../../libs/geomorphic-analysis" }
+state-array-codecs = { path = "../../libs/state-array-codecs" }
+app-commands = { path = "../../libs/app-commands" }

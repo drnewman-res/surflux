@@ -1,0 +1,45 @@
+[package]
+name = "state-array"
+version = "0.1.0"
+resolver = "3"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Low-overhead, zero-copy memory mapping
+memmap2 = "0.9.12"
+
+# High-performance parallel data chunk looping
+rayon = "1.12.0"
+
+# Linear algebra matrix layout support
+nalgebra = "0.35.0"
+
+# Unified error derivation support
+thiserror = "2.0.21"
+
+# Geotiff reader
+geotiff-reader = "0.11.0"
+
+# In memory raster
+ndarray = "0.17.2"
+
+# lidar reader
+las = { version = "0.11.1", features = ["laz-parallel"] }
+
+# kd-tree
+kiddo = "6.3.0"
+
+# Local crates
+lightweight-statemodel = { path = "../lightweight-statemodel" }
+
+[dev-dependencies]
+# Testing i/o
+tempfile = "3.10"
+geomorphic-analysis = { path = "../geomorphic-analysis" }
+
+[features]
+test-utils = []

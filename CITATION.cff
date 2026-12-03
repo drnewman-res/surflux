@@ -1,0 +1,48 @@
+cff-version: 1.2.0
+title: "SurFlux: A High-Performance State-Space Framework for Geomorphic Dynamics"
+message: "If you use this software in your research, please cite both the software release and the accompanying methodological article below."
+type: software
+authors:
+  - given-names: "Daniel R."
+    family-names: "Newman"
+    email: "daniel.newman.research@gmail.com"
+    affiliation: "Independent Researcher, Alberta, Canada"
+repository-code: "https://github.com/drnewman-res/surflux"
+abstract: "An open-source, memory-safe Rust engine for continuous four-dimensional spatiotemporal terrain assimilation and geomorphometric analysis over out-of-core memory-mapped state arrays."
+keywords:
+  - "quantitative-geomorphology"
+  - "state-space-modelling"
+  - "kalman-filter"
+  - "lidar"
+  - "digital-terrain-analysis"
+  - "geomorphic-change-detection"
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-03"
+
+references:
+  - type: article
+    authors:
+      - given-names: "Daniel R."
+        family-names: "Newman"
+      - given-names: "Yuichi S."
+        family-names: "Hayakawa"
+    title: "Characterizing local land-surface dynamics with spatio-temporal surface models and robust adaptive Kalman filters"
+    journal: "Geomorphology"
+    volume: 500
+    year: 2026
+    doi: "10.1016/j.geomorph.2026.110244"
+    notes: "Introduces higher-order spatio-temporal surface modeling, probabilistic attenuation, and uncertainty diagnostics."
+  - type: article
+    authors:
+      - given-names: "Daniel R."
+        family-names: "Newman"
+      - given-names: "Yuichi S."
+        family-names: "Hayakawa"
+    title: "Robust Land-Surface Parameterisation for Repeated Topographic Surveys in Dynamic Environments with Adaptive State-Space Models"
+    journal: "Remote Sensing"
+    volume: 17
+    issue: 12
+    year: 2025
+    doi: "10.3390/rs17121993"
+    notes: "Introduces continuous-discrete polynomial state-space models and robust adaptive Kalman filtering for repeated topographic surveys."

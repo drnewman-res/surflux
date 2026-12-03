@@ -1,0 +1,16 @@
+[package]
+name = "lightweight-statemodel"
+version = "0.1.0"
+resolver = "3"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nalgebra = "0.35"
+thiserror = "2.0"
+
+[features]
+benchmarking = []

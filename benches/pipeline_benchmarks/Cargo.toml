@@ -1,0 +1,76 @@
+[package]
+name = "pipeline_benchmarks"
+version = "0.1.0"
+resolver = "3"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lightweight-statemodel = { path = "../../libs/lightweight-statemodel", features = ["benchmarking"] }
+state-array = { path = "../../libs/state-array", features = ["test-utils"] }
+geomorphic-analysis = { path = "../../libs/geomorphic-analysis" }
+app-commands = { path = "../../libs/app-commands" }
+
+rayon = "1.12.0"
+nalgebra = "0.35.0"
+statrs = "0.19.1"
+dhat = "0.3.3"
+tempfile = "3.27.0"
+strum = "0.28"
+chrono = "0.4"
+geotiff-writer = "0.11"
+ndarray = "0.17"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "command_benches"
+path = "benches/command_benches.rs"
+harness = false
+
+[[bench]]
+name = "filter_benches"
+path = "benches/filter_benches.rs"
+harness = false
+
+[[bench]]
+name = "geomorphometry_benches"
+path = "benches/geomorphometry_benches.rs"
+harness = false
+
+#[[bench]]
+#name = "intake_stress_benches"
+#path = "benches/intake_stress_benches.rs"
+#harness = false
+
+[[bench]]
+name = "io_benches"
+path = "benches/io_benches.rs"
+harness = false
+
+#[[bench]]
+#name = "linear_nonlinear_benches"
+#path = "benches/linear_nonlinear_benches.rs"
+#harness = false
+
+[[bench]]
+name = "math_benches"
+path = "benches/math_benches.rs"
+harness = false
+
+[[bench]]
+name = "profile_alloc"
+path = "benches/profile_alloc.rs"
+harness = false
+
+#[[bench]]
+#name = "thread_pool_benches"
+#path = "benches/thread_pool_benches.rs"
+#harness = false
+
+[[bench]]
+name = "worker_pool_benches"
+path = "benches/worker_pool_benches.rs"
+harness = false

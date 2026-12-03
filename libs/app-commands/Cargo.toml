@@ -1,0 +1,23 @@
+[package]
+name = "app-commands"
+version = "0.1.0"
+resolver = "3"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+rayon = "1.8"
+nalgebra = "0.35"
+strum = "0.28"
+
+# Local workspace crate links pointing to the libs directory
+lightweight-statemodel = { path = "../lightweight-statemodel" }
+state-array = { path = "../state-array" }
+geomorphic-analysis = { path = "../geomorphic-analysis" }
+state-array-codecs = { path = "../state-array-codecs" }

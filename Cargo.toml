@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "apps/cli",
+    "apps/gui",
+    "libs/geomorphic-analysis",
+    "libs/lightweight-statemodel", 
+    "libs/state-array", 
+    "libs/state-array-codecs",
+    "libs/app-commands",
+    "benches/pipeline_benchmarks",
+]
+resolver = "3"
+
+[profile.release]
+incremental = true
+strip = true
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Daniel R. Newman <daniel.newman.research@gmail.com>"]
+description = "A high-performance state-space framework for four-dimensional spatiotemporal terrain assimilation and geomorphometry."
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/drnewman-res/surflux"
+keywords = ["geomorphometry", "kalman-filter", "state-space", "remote-sensing"]
+categories = ["science", "simulation"]

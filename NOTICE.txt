@@ -1,0 +1,26 @@
+SurFlux: A High-Performance State-Space Framework for Geomorphic Dynamics
+Copyright 2026 Daniel R. Newman
+
+This product includes software developed by Daniel R. Newman
+(Independent Researcher, Alberta, Canada; https://github.com/drnewman-res/surflux).
+
+=========================================================================
+ACADEMIC ATTRIBUTION & PROVENANCE
+=========================================================================
+The algorithms and physical formulations implemented in this software are
+originally described in the following works:
+
+1. Software & Benchmarks:
+   Newman, D. R. (2026). "SurFlux: A High-Performance State-Space Framework
+   for Geomorphic Dynamics." Submitted to Computers & Geosciences.
+
+2. Prior Groundwork 1:
+   Newman, D. R., & Hayakawa, Y. S. (2026). "Characterizing local land-surface dynamics with spatio-temporal surface models and robust adaptive Kalman filters."
+   Geomorphology, 500, 110244. https://doi.org/10.1016/j.geomorph.2026.110244
+
+3. Prior Groundwork 2:
+   Newman, D. R., & Hayakawa, Y. S. (2025). "Robust Land-Surface Parameterisation for Repeated Topographic Surveys in Dynamic Environments with Adaptive State-Space Models."
+   Remote Sensing, 17(12). https://doi.org/10.3390/rs17121993
+
+If you use or adapt this codebase in academic research or commercial derivatives,
+please retain this NOTICE file and cite the works above.
