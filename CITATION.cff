@@ -7,6 +7,7 @@ authors:
     family-names: "Newman"
     email: "daniel.newman.research@gmail.com"
     affiliation: "Independent Researcher, Alberta, Canada"
+    orcid: "https://orcid.org/0000-0002-8625-1550"
 repository-code: "https://github.com/drnewman-res/surflux"
 abstract: "An open-source, memory-safe Rust engine for continuous four-dimensional spatiotemporal terrain assimilation and geomorphometric analysis over out-of-core memory-mapped state arrays."
 keywords:
