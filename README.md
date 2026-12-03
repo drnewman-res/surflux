@@ -6,7 +6,8 @@
 <h1 align="center">SurFlux: A High-Performance State-Space Framework for Geomorphic Dynamics</h1>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://shields.io" alt="License: Apache-2.0"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://doi.org/10.5281/zenodo.24801107"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24801107.svg" alt="DOI: 10.5281/zenodo.24801107"></a>
 </p>
 
 **SurFlux** is an open-source, memory-safe Rust engine for continuous four-dimensional spatiotemporal terrain assimilation and geomorphometric analysis. Designed for researchers studying landslides, glaciology, fluvial environments, and generic geomorphological and geomorphometric inquiries. SurFlux replaces static epoch-by-epoch differencing with localized, M-robust, adaptive Spatio-Temporal Kalman Filters (ST-KF) and Iterated Extended Kalman Filters (IEKF) operating over out-of-core memory-mapped state databases.
