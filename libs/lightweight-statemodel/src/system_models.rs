@@ -67,18 +67,19 @@ impl TimeScale {
     }
 }
 
-/// # Kinematic Surface Schema
+/// # SurfaceModelSchema
 ///
+/// Renamed from Kinematic Surface Schema in v0.1.1
 /// Coordinates spatial polynomial definitions and temporal kinematic layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KinematicSurfaceSchema {
+pub struct SurfaceModelSchema {
     pub polynomial_order: usize,
     pub kinematic_order: usize,
     pub translation: bool,
     pub time_scale: TimeScale,
 }
 
-impl KinematicSurfaceSchema {
+impl SurfaceModelSchema {
     pub fn new(polynomial_order: usize, kinematic_order: usize, translation: bool, time_scale: TimeScale) -> Self {
         Self {
             polynomial_order,
@@ -162,6 +163,163 @@ impl KinematicSurfaceSchema {
         x_pow * y_pow
     }
 
+    #[inline(always)]
+    pub fn factorial(n: usize) -> f64 {
+        const FACTORIAL_LUT: [f64; 8] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0];
+        if n < 8 {
+            FACTORIAL_LUT[n]
+        } else {
+            (1..=n).product::<usize>() as f64
+        }
+    }
+
+    #[inline(always)]
+    pub fn binomial(n: usize, k: usize) -> f64 {
+        if k > n {
+            return 0.0;
+        }
+        let k = k.min(n - k);
+        let mut res = 1.0;
+        for i in 0..k {
+            res *= (n - i) as f64 / (i + 1) as f64;
+        }
+        res
+    }
+
+    /// Populates spatial rows 0..n_spatial of j_mat and out_x for a coordinate shift
+    /// (direction_sign * vx * dt, direction_sign * vy * dt).
+    #[inline]
+    fn populate_spatial_shift_block(
+        &self,
+        x: &DVector<f64>,
+        dt: f64,
+        direction_sign: f64,
+        out_x: &mut DVector<f64>,
+        j_mat: &mut DMatrix<f64>,
+    ) {
+        let Some((vx_idx, vy_idx)) = self.get_translation_velocity_indices() else {
+            return;
+        };
+        let n_spatial = self.calculate_spatial_terms_count();
+        let shift_x = direction_sign * x[vx_idx] * dt;
+        let shift_y = direction_sign * x[vy_idx] * dt;
+        let dshift_dv = direction_sign * dt;
+
+        for target_idx in 0..n_spatial {
+            let Some((ta, tb)) = self.unroll_exponents_for_term(target_idx) else {
+                continue;
+            };
+            let mut shifted_val = 0.0;
+            let mut df_dvx = 0.0;
+            let mut df_dvy = 0.0;
+
+            for src_idx in 0..n_spatial {
+                let Some((sa, sb)) = self.unroll_exponents_for_term(src_idx) else {
+                    continue;
+                };
+                if sa < ta || sb < tb {
+                    continue;
+                }
+                let rem_a = sa - ta;
+                let rem_b = sb - tb;
+                let binom_prod = Self::binomial(sa, ta) * Self::binomial(sb, tb);
+
+                let dx_pow = if rem_a == 0 { 1.0 } else { shift_x.powi(rem_a as i32) };
+                let dy_pow = if rem_b == 0 { 1.0 } else { shift_y.powi(rem_b as i32) };
+                let coeff = binom_prod * dx_pow * dy_pow;
+
+                j_mat[(target_idx, src_idx)] = coeff;
+                shifted_val += coeff * x[src_idx];
+
+                if rem_a >= 1 {
+                    let d_dx = (rem_a as f64)
+                        * (if rem_a == 1 { 1.0 } else { shift_x.powi((rem_a - 1) as i32) });
+                    df_dvx += binom_prod * d_dx * dy_pow * dshift_dv * x[src_idx];
+                }
+                if rem_b >= 1 {
+                    let d_dy = (rem_b as f64)
+                        * (if rem_b == 1 { 1.0 } else { shift_y.powi((rem_b - 1) as i32) });
+                    df_dvy += binom_prod * dx_pow * d_dy * dshift_dv * x[src_idx];
+                }
+            }
+
+            out_x[target_idx] = shifted_val;
+            j_mat[(target_idx, vx_idx)] += df_dvx;
+            j_mat[(target_idx, vy_idx)] += df_dvy;
+        }
+    }
+
+    /// Evaluates the Eulerian physical derivative d^(a+b+layer) z / (dx^a dy^b dt^layer)
+    /// by expanding (D/Dt - v . grad)^layer and invokes on_sensitivity(state_idx, d_deriv_dx_i)
+    /// for every non-zero sensitivity entry.
+    #[inline]
+    pub fn accumulate_eulerian_rate_sensitivities<F>(
+        &self,
+        x: &DVector<f64>,
+        a: usize,
+        b: usize,
+        layer: usize,
+        mut on_sensitivity: F,
+    ) -> f64
+    where
+        F: FnMut(usize, f64),
+    {
+        let Some((vx_idx, vy_idx)) = self.get_translation_velocity_indices() else {
+            return self
+                .evaluate_derivative_term(x, a, b, layer)
+                .map(|(v, idx, s)| {
+                    on_sensitivity(idx, s);
+                    v
+                })
+                .unwrap_or(0.0);
+        };
+
+        let vx = x[vx_idx];
+        let vy = x[vy_idx];
+        let mut eulerian_deriv = 0.0;
+
+        for j in 0..=layer {
+            let m = layer - j;
+            let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
+            let binom_kj = Self::binomial(layer, j);
+
+            for r in 0..=j {
+                let u = a + (j - r);
+                let w = b + r;
+                let Some((deriv_val, coeff_idx, deriv_scale)) =
+                    self.evaluate_derivative_term(x, u, w, m)
+                else {
+                    continue;
+                };
+
+                let base_weight = sign * binom_kj * Self::binomial(j, r);
+                let pow_x = j - r;
+                let pow_y = r;
+                let vx_pow = if pow_x == 0 { 1.0 } else { vx.powi(pow_x as i32) };
+                let vy_pow = if pow_y == 0 { 1.0 } else { vy.powi(pow_y as i32) };
+                let v_monomial = vx_pow * vy_pow;
+
+                eulerian_deriv += base_weight * v_monomial * deriv_val;
+                on_sensitivity(coeff_idx, base_weight * v_monomial * deriv_scale);
+
+                if pow_x >= 1 {
+                    let dvx = (pow_x as f64)
+                        * (if pow_x == 1 { 1.0 } else { vx.powi((pow_x - 1) as i32) })
+                        * vy_pow;
+                    on_sensitivity(vx_idx, base_weight * dvx * deriv_val);
+                }
+                if pow_y >= 1 {
+                    let dvy = (pow_y as f64)
+                        * vx_pow
+                        * (if pow_y == 1 { 1.0 } else { vy.powi((pow_y - 1) as i32) });
+                    on_sensitivity(vy_idx, base_weight * dvy * deriv_val);
+                }
+            }
+        }
+
+        eulerian_deriv
+    }
+    
     /// Computes the analytical partial derivative (dz/dx) at a coordinate 
     /// for any arbitrary polynomial order by tracking term exponents.
     #[inline]
@@ -289,8 +447,8 @@ impl KinematicSurfaceSchema {
         Some((kinematic_layer * spatial_terms) + term_idx)
     }
 
-    /// Evaluates a scaled partial derivative `(d^(p+q) / dx^p dy^q)` on a specific kinematic `layer`
-    /// along with its state vector index and factorial scale `(value, state_idx, factorial_scale)`.
+    /// Evaluates a scaled partial derivative (d^(p+q) / dx^p dy^q) on a specific kinematic layer
+    /// along with its state vector index and factorial scale (value, state_idx, factorial_scale).
     #[inline(always)]
     pub fn evaluate_derivative_term(
         &self,
@@ -299,17 +457,12 @@ impl KinematicSurfaceSchema {
         y_deriv: usize,
         layer: usize,
     ) -> Option<(f64, usize, f64)> {
-        const FACTORIAL_LUT: [f64; 8] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0];
         let n_spatial = self.calculate_spatial_terms_count();
 
         for term_idx in 0..n_spatial {
             if let Some((p, q)) = self.unroll_exponents_for_term(term_idx) {
                 if p == x_deriv && q == y_deriv {
-                    let scale = if p < 8 && q < 8 {
-                        FACTORIAL_LUT[p] * FACTORIAL_LUT[q]
-                    } else {
-                        ((1..=p).product::<usize>() as f64) * ((1..=q).product::<usize>() as f64)
-                    };
+                    let scale = Self::factorial(p) * Self::factorial(q);
 
                     if let Some(state_idx) = self.coordinate_state_index(term_idx, layer) {
                         let raw_coef = x.get(state_idx).copied().unwrap_or(0.0);
@@ -319,59 +472,6 @@ impl KinematicSurfaceSchema {
             }
         }
         None
-    }
-
-    /// ## Spatial Derivative Evaluation (Instantaneous vs. Advection-Projected)
-    /// When `project_advection == false` (or `self.translation == false`), returns the instantaneous
-    ///   spatial derivative at the current posterior epoch (`dt = 0`).
-    /// When `project_advection == true`, unwinds material rate and horizontal advection across `dt`:
-    ///   `d_eulerian(t + dt) = d_raw + (rate - v_x * d/dx - v_y * d/dy) * dt`.
-    #[inline(always)]
-    pub fn evaluate_spatial_derivative(
-        &self,
-        x: &nalgebra::DVector<f64>,
-        x_deriv: usize,
-        y_deriv: usize,
-        project_advection: bool,
-        dt: f64,
-    ) -> f64 {
-        let raw_coef = self
-            .evaluate_derivative_term(x, x_deriv, y_deriv, 0)
-            .map(|(val, _, _)| val)
-            .unwrap_or(0.0);
-
-        if !project_advection || !self.translation {
-            return raw_coef;
-        }
-
-        let Some((vx_idx, vy_idx)) = self.get_translation_velocity_indices() else {
-            return raw_coef;
-        };
-
-        let vx = x.get(vx_idx).copied().unwrap_or(0.0);
-        let vy = x.get(vy_idx).copied().unwrap_or(0.0);
-
-        let rate_term = self
-            .evaluate_derivative_term(x, x_deriv, y_deriv, 1)
-            .map(|(val, _, _)| val)
-            .unwrap_or(0.0)
-            * dt;
-
-        let adv_x = self
-            .evaluate_derivative_term(x, x_deriv + 1, y_deriv, 0)
-            .map(|(val, _, _)| val)
-            .unwrap_or(0.0)
-            * vx
-            * dt;
-
-        let adv_y = self
-            .evaluate_derivative_term(x, x_deriv, y_deriv + 1, 0)
-            .map(|(val, _, _)| val)
-            .unwrap_or(0.0)
-            * vy
-            * dt;
-
-        raw_coef + rate_term - (adv_x + adv_y)
     }
 
     /// Evaluates a spatial partial derivative (d^(x_deriv+y_deriv) / dx^x_deriv dy^y_deriv)
@@ -431,10 +531,10 @@ impl KinematicSurfaceSchema {
         c_lag_raw * target_scale
     }
 
-    /// Computes `(eulerian_value, eulerian_variance)` for a kinematic rate term `(x_deriv, y_deriv, layer)`
-    /// by unwinding horizontal advection (`v_x * d/dx + v_y * d/dy`) and propagating covariance via
-    /// the sparse Jacobian row `J * P * J^T`.
-    #[inline(always)]
+    /// Computes (eulerian_value, eulerian_variance) for a kinematic rate term (x_deriv, y_deriv, layer)
+    /// by expanding the convective operator (D/Dt - v . grad)^layer for constant translation
+    /// velocity (vx, vy), and propagating covariance via the sparse Jacobian row J * P * J^T.
+    #[inline]
     pub fn evaluate_eulerian_rate_with_variance(
         &self,
         x: &nalgebra::DVector<f64>,
@@ -449,64 +549,129 @@ impl KinematicSurfaceSchema {
             return (0.0, 0.0);
         };
 
-        let mut variance = rate_scale * rate_scale * p[(rate_idx, rate_idx)];
-
-        if !self.translation {
+        if !self.translation || layer == 0 || self.get_translation_velocity_indices().is_none() {
+            let variance = rate_scale * rate_scale * p[(rate_idx, rate_idx)];
             return (lagrangian_val, variance);
         }
 
-        let Some((vx_idx, vy_idx)) = self.get_translation_velocity_indices() else {
-            return (lagrangian_val, variance);
-        };
+        let mut j_entries: [(usize, f64); 32] = [(0, 0.0); 32];
+        let mut j_len = 0usize;
 
-        let vx = x.get(vx_idx).copied().unwrap_or(0.0);
-        let vy = x.get(vy_idx).copied().unwrap_or(0.0);
+        let eulerian_val = self.accumulate_eulerian_rate_sensitivities(
+            x,
+            x_deriv,
+            y_deriv,
+            layer,
 
-        let (grad_x, gx_idx, gx_scale) = self
-            .evaluate_derivative_term(x, x_deriv + 1, y_deriv, layer)
-            .unwrap_or((0.0, 0, 0.0));
-        let (grad_y, gy_idx, gy_scale) = self
-            .evaluate_derivative_term(x, x_deriv, y_deriv + 1, layer)
-            .unwrap_or((0.0, 0, 0.0));
+            |idx, val| {
+                if val == 0.0 {
+                    return;
+                }
+                for entry in &mut j_entries[..j_len] {
+                    if entry.0 == idx {
+                        entry.1 += val;
+                        return;
+                    }
+                }
+                debug_assert!(j_len < j_entries.len());
+                if j_len < j_entries.len() {
+                    j_entries[j_len] = (idx, val);
+                    j_len += 1;
+                }
+            },
+        );
 
-        let eulerian_val = lagrangian_val - (grad_x * vx + grad_y * vy);
-
-        // Jacobian row sensitivities for `eulerian_val = c_rate*s_rate - (c_gx*s_gx)*vx - (c_gy*s_gy)*vy`
-        let j_rate = rate_scale;
-        let j_vx = -grad_x;
-        let j_vy = -grad_y;
-        let j_gx = -vx * gx_scale;
-        let j_gy = -vy * gy_scale;
-
-        // Core variance terms across {rate_idx, vx_idx, vy_idx}
-        variance += j_vx * j_vx * p[(vx_idx, vx_idx)]
-            + j_vy * j_vy * p[(vy_idx, vy_idx)]
-            + 2.0 * j_rate * j_vx * p[(rate_idx, vx_idx)]
-            + 2.0 * j_rate * j_vy * p[(rate_idx, vy_idx)]
-            + 2.0 * j_vx * j_vy * p[(vx_idx, vy_idx)];
-
-        // Additional cross-covariance terms from uncertainty in the higher-order spatial rate gradients
-        if gx_scale > 0.0 {
-            variance += j_gx * j_gx * p[(gx_idx, gx_idx)]
-                + 2.0 * j_rate * j_gx * p[(rate_idx, gx_idx)]
-                + 2.0 * j_vx * j_gx * p[(vx_idx, gx_idx)]
-                + 2.0 * j_vy * j_gx * p[(vy_idx, gx_idx)];
-        }
-        if gy_scale > 0.0 {
-            variance += j_gy * j_gy * p[(gy_idx, gy_idx)]
-                + 2.0 * j_rate * j_gy * p[(rate_idx, gy_idx)]
-                + 2.0 * j_vx * j_gy * p[(vx_idx, gy_idx)]
-                + 2.0 * j_vy * j_gy * p[(vy_idx, gy_idx)];
-        }
-        if gx_scale > 0.0 && gy_scale > 0.0 {
-            variance += 2.0 * j_gx * j_gy * p[(gx_idx, gy_idx)];
+        let mut variance = 0.0;
+        for a_i in 0..j_len {
+            let (idx_a, ja) = j_entries[a_i];
+            variance += ja * ja * p[(idx_a, idx_a)];
+            for b_i in (a_i + 1)..j_len {
+                let (idx_b, jb) = j_entries[b_i];
+                variance += 2.0 * ja * jb * p[(idx_a, idx_b)];
+            }
         }
 
         (eulerian_val, variance.max(0.0))
     }
 
+    /// Projects the hybrid posterior (x, p) (spatial = Eulerian, kinematic + velocity = Lagrangian)
+    /// into the pure Lagrangian frame (+vx * dt, +vy * dt on spatial rows 0..n_spatial).
+    pub fn project_hybrid_to_lagrangian_in_place(
+        &self,
+        x: &DVector<f64>,
+        p: &DMatrix<f64>,
+        dt: f64,
+        out_x: &mut DVector<f64>,
+        out_p: &mut DMatrix<f64>,
+        j_mat: &mut DMatrix<f64>,
+        tmp_mat: &mut DMatrix<f64>,
+    ) {
+        out_x.copy_from(x);
+        if !self.translation || dt == 0.0 || self.get_translation_velocity_indices().is_none() {
+            out_p.copy_from(p);
+            return;
+        }
+
+        j_mat.fill_with_identity();
+        self.populate_spatial_shift_block(x, dt, 1.0, out_x, j_mat);
+
+        InPlaceGemm::gemm(tmp_mat, 1.0, j_mat, p, 0.0);
+        InPlaceGemm::gemm_bt_sym(out_p, 1.0, tmp_mat, j_mat, 0.0);
+    }
+
+    /// Projects the hybrid posterior (x, p) (spatial = Eulerian, kinematic + velocity = Lagrangian)
+    /// into the pure Eulerian frame by expanding (D/Dt - v . grad)^k on kinematic tiers k >= 1
+    pub fn project_hybrid_to_eulerian_in_place(
+        &self,
+        x: &DVector<f64>,
+        p: &DMatrix<f64>,
+        out_x: &mut DVector<f64>,
+        out_p: &mut DMatrix<f64>,
+        j_mat: &mut DMatrix<f64>,
+        tmp_mat: &mut DMatrix<f64>,
+    ) {
+        out_x.copy_from(x);
+        if !self.translation
+            || self.kinematic_order == 0
+            || self.get_translation_velocity_indices().is_none()
+        {
+            out_p.copy_from(p);
+            return;
+        }
+
+        let n_spatial = self.calculate_spatial_terms_count();
+        j_mat.fill_with_identity();
+
+        for layer in 1..=self.kinematic_order {
+            for term_idx in 0..n_spatial {
+                let Some((a, b)) = self.unroll_exponents_for_term(term_idx) else {
+                    continue;
+                };
+                let Some(row_idx) = self.coordinate_state_index(term_idx, layer) else {
+                    continue;
+                };
+                let target_scale = Self::factorial(a) * Self::factorial(b);
+
+                j_mat[(row_idx, row_idx)] = 0.0;
+                let eulerian_deriv = self.accumulate_eulerian_rate_sensitivities(
+                    x,
+                    a,
+                    b,
+                    layer,
+
+                    |idx, s| j_mat[(row_idx, idx)] += s / target_scale,
+                );
+
+                out_x[row_idx] = eulerian_deriv / target_scale;
+            }
+        }
+
+        InPlaceGemm::gemm(tmp_mat, 1.0, j_mat, p, 0.0);
+        InPlaceGemm::gemm_bt_sym(out_p, 1.0, tmp_mat, j_mat, 0.0);
+    }
+
     /// Internal helper applying a polynomial coordinate shift and propagating
-    /// covariance through the full EKF Jacobian `F = d(T(x) * x) / dx`.
+    /// covariance through the full EKF Jacobian F = d(T(x) * x) / dx.
     #[inline]
     fn project_coordinate_shift(
         &self,
@@ -517,102 +682,26 @@ impl KinematicSurfaceSchema {
         x_out: &mut DVector<f64>,
         p_out: &mut DMatrix<f64>,
     ) -> Result<(), FilterError> {
-        let n_spatial = self.calculate_spatial_terms_count();
-
-        x_out.fill(0.0);
-        p_out.fill(0.0);
+        x_out.copy_from(&model.x);
 
         if !self.translation || dt == 0.0 {
-            x_out.copy_from(&model.x);
             p_out.copy_from(&model.p);
             return Ok(());
         }
 
-        let (vx_idx, vy_idx) = self.get_translation_velocity_indices()
-            .ok_or(FilterError::DimensionMismatch)?;
+        if self.get_translation_velocity_indices().is_none() {
+            return Err(FilterError::DimensionMismatch);
+        }
 
-        let shift_x = direction_sign * model.x[vx_idx] * dt;
-        let shift_y = direction_sign * model.x[vy_idx] * dt;
-        let dshift_dv = direction_sign * dt;
-
-        let binomial = |n: usize, k: usize| -> f64 {
-            if k > n { return 0.0; }
-            let mut res = 1.0;
-            for i in 0..k {
-                res *= (n - i) as f64 / (i + 1) as f64;
-            }
-            res
-        };
-
-        // Build polynomial shift matrix T(x)
         ws.transition_matrix.fill_with_identity();
+        self.populate_spatial_shift_block(
+            &model.x,
+            dt,
+            direction_sign,
+            x_out,
+            &mut ws.transition_matrix,
+        );
 
-        for target_idx in 0..n_spatial {
-            let (p, q) = self.unroll_exponents_for_term(target_idx)
-                .ok_or(FilterError::DimensionMismatch)?;
-
-            for source_idx in 0..n_spatial {
-                let (m, n) = self.unroll_exponents_for_term(source_idx)
-                    .ok_or(FilterError::DimensionMismatch)?;
-
-                if p <= m && q <= n {
-                    let k_x = m - p;
-                    let k_y = n - q;
-                    let factor = binomial(m, p)
-                        * binomial(n, q)
-                        * shift_x.powi(k_x as i32)
-                        * shift_y.powi(k_y as i32);
-                    ws.transition_matrix[(target_idx, source_idx)] = factor;
-                }
-            }
-        }
-
-        // Project state vector: x_out = T(x) * model.x
-        x_out.gemv(1.0, &ws.transition_matrix, &model.x, 0.0);
-
-        // Augment `ws.transition_matrix` into full EKF Jacobian F = d(T(x)*x)/dx
-        for target_idx in 0..n_spatial {
-            let (p, q) = self.unroll_exponents_for_term(target_idx)
-                .ok_or(FilterError::DimensionMismatch)?;
-
-            let mut df_dvx = 0.0;
-            let mut df_dvy = 0.0;
-
-            for source_idx in 0..n_spatial {
-                let (m, n) = self.unroll_exponents_for_term(source_idx)
-                    .ok_or(FilterError::DimensionMismatch)?;
-
-                if p <= m && q <= n {
-                    let k_x = m - p;
-                    let k_y = n - q;
-                    let binom_prod = binomial(m, p) * binomial(n, q);
-                    let x_val = model.x[source_idx];
-
-                    if k_x > 0 {
-                        let d_factor_dvx = binom_prod
-                            * (k_x as f64)
-                            * shift_x.powi((k_x - 1) as i32)
-                            * dshift_dv
-                            * shift_y.powi(k_y as i32);
-                        df_dvx += d_factor_dvx * x_val;
-                    }
-
-                    if k_y > 0 {
-                        let d_factor_dvy = binom_prod
-                            * shift_x.powi(k_x as i32)
-                            * (k_y as f64)
-                            * shift_y.powi((k_y - 1) as i32)
-                            * dshift_dv;
-                        df_dvy += d_factor_dvy * x_val;
-                    }
-                }
-            }
-
-            ws.transition_matrix[(target_idx, vx_idx)] += df_dvx;
-            ws.transition_matrix[(target_idx, vy_idx)] += df_dvy;
-        }
-
-        // Project covariance matrix: P_out = F * model.p * F^T
         ws.state_dim_scratch.fill(0.0);
         InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.transition_matrix, &model.p, 0.0);
         InPlaceGemm::gemm_bt_sym(p_out, 1.0, &ws.state_dim_scratch, &ws.transition_matrix, 0.0);
@@ -620,7 +709,7 @@ impl KinematicSurfaceSchema {
         Ok(())
     }
 
-    /// Accumulates diagonal spatial Taylor truncation covariance `Q_trunc` onto `q_out`
+    /// Accumulates diagonal spatial Taylor truncation covariance Q_trunc onto q_out
     /// using the schema's derivative and state-indexing helpers across all polynomial and kinematic orders.
     #[inline]
     fn accumulate_truncation_noise(
@@ -638,7 +727,7 @@ impl KinematicSurfaceSchema {
             return;
         }
 
-        // Frobenius norm of the degree-`m` (`m = P`) spatial derivative tensor via schema helpers
+        // Frobenius norm of the degree-m (m = P) spatial derivative via schema helpers
         let m = self.polynomial_order;
         let mut tensor_sq_sum = 0.0;
         let mut binom_m_q = 1.0; // C(m, q), starting at q = 0
@@ -740,7 +829,7 @@ pub trait SystemModel {
 }
 
 
-impl SystemModel for KinematicSurfaceSchema {
+impl SystemModel for SurfaceModelSchema {
     #[inline(always)]
     fn total_state_dimension(&self) -> usize {
         self.calculate_total_state_dimension()
@@ -938,7 +1027,7 @@ pub trait NonLinearPhysicsModel: SystemModel {
     ) -> Result<(), FilterError>;
 }
 
-impl NonLinearPhysicsModel for KinematicSurfaceSchema {
+impl NonLinearPhysicsModel for SurfaceModelSchema {
     #[inline]
     fn evaluate_observation_physics(
         &self,

@@ -1,7 +1,7 @@
 use strum::{EnumIter, Display, EnumString, EnumMessage};
 use crate::kernels::{LayerExecutionTrack, geometry, morphodynamics, non_local, telemetry, uncertainty};
 
-use lightweight_statemodel::KinematicSurfaceSchema;
+use lightweight_statemodel::SurfaceModelSchema;
 use crate::kernels::ReferenceFrame;
 
 /// Declares which reference frames, probability weightings, and minimum state schemas
@@ -29,7 +29,7 @@ pub struct ParameterCapabilities {
 impl ParameterCapabilities {
     /// Evaluates whether this parameter can produce non-trivial output under the loaded lsma schema.
     #[inline]
-    pub fn is_compatible_with_schema(&self, schema: &KinematicSurfaceSchema) -> bool {
+    pub fn is_compatible_with_schema(&self, schema: &SurfaceModelSchema) -> bool {
         schema.polynomial_order >= self.min_polynomial_order
             && schema.kinematic_order >= self.min_kinematic_order
             && (!self.requires_translation || schema.translation)
@@ -37,7 +37,7 @@ impl ParameterCapabilities {
 
     /// Evaluates whether switching Eulerian vs. Lagrangian produces distinct values under schema.
     #[inline]
-    pub fn has_distinct_frames(&self, schema: &KinematicSurfaceSchema) -> bool {
+    pub fn has_distinct_frames(&self, schema: &SurfaceModelSchema) -> bool {
         self.supports_frame && schema.translation
     }
 }

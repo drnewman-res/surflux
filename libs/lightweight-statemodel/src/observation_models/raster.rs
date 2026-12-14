@@ -1,5 +1,5 @@
 use nalgebra::{DMatrix, DVector};
-use crate::system_models::KinematicSurfaceSchema;
+use crate::system_models::SurfaceModelSchema;
 use super::ObservationModel;
 
 pub struct RasterWorkspace {
@@ -28,7 +28,7 @@ impl ElevationSensorModel {
 }
 
 impl ObservationModel for ElevationSensorModel {
-    type System = KinematicSurfaceSchema;
+    type System = SurfaceModelSchema;
     type ModelWorkspace = RasterWorkspace;
 
     #[inline]
@@ -73,7 +73,7 @@ impl ObservationModel for ElevationSensorModel {
     #[inline(always)]
     fn measurement_matrix(
         &self,
-        schema: &KinematicSurfaceSchema,
+        schema: &SurfaceModelSchema,
         coord_x: &DVector<f64>,
         coord_y: &DVector<f64>,
         h_matrix: &mut DMatrix<f64>,

@@ -6,7 +6,7 @@ use strum::{EnumIter, EnumString, Display};
 use state_array::state_io::layout_header::{ArrayLayoutHeader, HEADER_BLOCK_SIZE_BYTES};
 use state_array::state_io::state_mmap::{MemoryMappedStateArray, CellRecordStatus};
 use state_array::state_io::telemetry_mmap::MemoryMappedTelemetryArray;
-use lightweight_statemodel::KinematicSurfaceSchema;
+use lightweight_statemodel::SurfaceModelSchema;
 use lightweight_statemodel::state_models::LightweightStateModel;
 use lightweight_statemodel::telemetry::TelemetryRecord;
 use lightweight_statemodel::system_models::TimeScale;
@@ -201,7 +201,7 @@ impl GeneralImporter {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let meta = decoder.read_header().map_err(|e| e.into())?;
         
-        let schema = KinematicSurfaceSchema {
+        let schema = SurfaceModelSchema {
             polynomial_order: meta.polynomial_order as usize,
             kinematic_order: meta.kinematic_order as usize,
             translation: meta.translation_flag != 0,

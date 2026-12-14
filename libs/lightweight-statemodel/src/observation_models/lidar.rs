@@ -1,5 +1,5 @@
 use nalgebra::{DMatrix, DVector};
-use crate::system_models::KinematicSurfaceSchema;
+use crate::system_models::SurfaceModelSchema;
 use super::ObservationModel;
 
 pub struct LidarWorkspace {
@@ -27,7 +27,7 @@ impl LidarSensorModel {
 }
 
 impl ObservationModel for LidarSensorModel {
-    type System = KinematicSurfaceSchema;
+    type System = SurfaceModelSchema;
     type ModelWorkspace = LidarWorkspace;
 
     #[inline]
@@ -72,7 +72,7 @@ impl ObservationModel for LidarSensorModel {
     #[inline(always)]
     fn measurement_matrix(
         &self,
-        schema: &KinematicSurfaceSchema,
+        schema: &SurfaceModelSchema,
         coord_x: &DVector<f64>,
         coord_y: &DVector<f64>,
         h_matrix: &mut DMatrix<f64>,

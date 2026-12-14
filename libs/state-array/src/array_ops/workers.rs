@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema};
+use lightweight_statemodel::system_models::{SurfaceModelSchema};
 use lightweight_statemodel::observation_models::{ObservationModel, DualApertureWindow, ApertureMode, ElevationSensorModel, LidarSensorModel};
 use lightweight_statemodel::lightweight_filter::{LightweightKalmanFilter, FilterWorkspace, EstimationPolicy, NonLinearPolicy};
 use lightweight_statemodel::state_models::LightweightStateModel;
@@ -17,12 +17,13 @@ use super::tracker::ArrayProcessingTracker;
 trait SpatialIntakeAdapter {
     type Sensor: ObservationModel;
     const IS_DYNAMIC: bool;
+    const USES_SPATIAL_ADVECTION: bool;
 
     fn sensor(&self) -> &Self::Sensor;
 
     fn has_valid_origin(&self, cell_x: usize, cell_y: usize, center_x: f64, center_y: f64) -> bool;
 
-    fn inner_capacity(&self, schema: &KinematicSurfaceSchema) -> usize;
+    fn inner_capacity(&self, schema: &SurfaceModelSchema) -> usize;
     
     fn harvest_window(
         &self, 
@@ -35,7 +36,7 @@ trait SpatialIntakeAdapter {
     );
 
     /// Computes the user-configured workspace allocation capacity
-    fn initial_capacity(&self, schema: &KinematicSurfaceSchema) -> usize;
+    fn initial_capacity(&self, schema: &SurfaceModelSchema) -> usize;
 }
 
 pub struct RasterIntake<'a> {
@@ -68,6 +69,7 @@ impl<'a> RasterIntake<'a> {
 impl<'a> SpatialIntakeAdapter for RasterIntake<'a> {
     type Sensor = ElevationSensorModel;
     const IS_DYNAMIC: bool = false;
+    const USES_SPATIAL_ADVECTION: bool = true;
 
     #[inline(always)]
     fn sensor(&self) -> &Self::Sensor {
@@ -82,7 +84,7 @@ impl<'a> SpatialIntakeAdapter for RasterIntake<'a> {
         }
     }
 
-    fn inner_capacity(&self, schema: &KinematicSurfaceSchema) -> usize {
+    fn inner_capacity(&self, schema: &SurfaceModelSchema) -> usize {
         let ((min_dx, min_dy), _) = self.raster.metric_resolution_bounds();
         let rx = (self.inner_radius / min_dx).ceil() as usize;
         let ry = (self.inner_radius / min_dy).ceil() as usize;
@@ -108,7 +110,7 @@ impl<'a> SpatialIntakeAdapter for RasterIntake<'a> {
             .expect("Fatal: Failed to slice raster window segment from disk storage.");
     }
 
-    fn initial_capacity(&self, schema: &KinematicSurfaceSchema) -> usize {
+    fn initial_capacity(&self, schema: &SurfaceModelSchema) -> usize {
         let radius = if schema.translation {
             self.outer_radius
         } else {
@@ -131,6 +133,7 @@ struct LidarIntake<'a> {
 impl<'a> SpatialIntakeAdapter for LidarIntake<'a> {
     type Sensor = LidarSensorModel;
     const IS_DYNAMIC: bool = true; // Activates shape resizing at compile-time
+    const USES_SPATIAL_ADVECTION: bool = true;
 
     #[inline(always)]
     fn sensor(&self) -> &Self::Sensor { self.sensor }
@@ -140,7 +143,7 @@ impl<'a> SpatialIntakeAdapter for LidarIntake<'a> {
         self.lidar.has_valid_origin(center_x, center_y, self.inner_radius)
     }
 
-    fn inner_capacity(&self, schema: &KinematicSurfaceSchema) -> usize {
+    fn inner_capacity(&self, schema: &SurfaceModelSchema) -> usize {
         schema.calculate_spatial_terms_count()
     }
 
@@ -160,7 +163,7 @@ impl<'a> SpatialIntakeAdapter for LidarIntake<'a> {
     }
 
     #[inline(always)]
-    fn initial_capacity(&self, schema: &KinematicSurfaceSchema) -> usize {
+    fn initial_capacity(&self, schema: &SurfaceModelSchema) -> usize {
         // Derives minimum solving capacity from the schema
         schema.calculate_spatial_terms_count()
     }
@@ -195,7 +198,7 @@ fn process_spatial_array_backend<I>(
 ) -> Result<(), std::io::Error> 
 where
     I: SpatialIntakeAdapter + Sync + Send,
-    I::Sensor: ObservationModel<System = KinematicSurfaceSchema>,
+    I::Sensor: ObservationModel<System = SurfaceModelSchema>,
     <I::Sensor as ObservationModel>::ModelWorkspace: 'static,
 {
     let state_writer = state_db.concurrent_writer();
@@ -248,14 +251,14 @@ where
             let model_ws = cached
                 .model_ws
                 .downcast_mut::<<I::Sensor as ObservationModel>::ModelWorkspace>()
-                .expect("TLS model workspace type mismatch");
+                .expect("Model workspace type mismatch");
 
             let (cell_x, cell_y) = db_ref.header.index_to_coord(record_idx);
 
             let center_world_x = db_ref.header.left_anchor + (cell_x as f64 * db_ref.header.spatial_resolution_x);
             let center_world_y = db_ref.header.top_anchor - (cell_y as f64 * db_ref.header.spatial_resolution_y);
 
-            let aperture = if sys_ref.translation {
+            let aperture = if sys_ref.translation && I::USES_SPATIAL_ADVECTION {
                 ApertureMode::Outer
             } else {
                 ApertureMode::Inner
@@ -289,6 +292,10 @@ where
 
             match db_ref.read_cell_record(record_idx, current_cell) {
                 CellRecordStatus::Uninitialized => {
+                    if !intake_ref.sensor().can_initialize() {
+                        tracker.inc_skipped(); // cannot initialize from rate observations
+                        return;
+                    }
                     // Cell has never been initialized (update_count == 0) -> run WLS hot-start
                     if LightweightKalmanFilter::initialize_state_via_wls(
                         current_cell, &schema, intake_ref.sensor(), obs_window, core_window, ApertureMode::Inner, ws, model_ws, policy.init_p_diag as f32, 
@@ -302,25 +309,30 @@ where
                 }
 
                 CellRecordStatus::Active { update_count, timestamp: historic_timestamp_seconds, .. } => {
+                    if current_survey_timestamp_seconds < historic_timestamp_seconds {
+                        tracker.inc_skipped();
+                        return;
+                    }
+
                     let custom_cell_dt: f64 = sys_ref.time_scale.calculate_dt(
-                        current_survey_timestamp_seconds, 
-                        historic_timestamp_seconds
+                        current_survey_timestamp_seconds,
+                        historic_timestamp_seconds,
                     );
 
                     let _pred = LightweightKalmanFilter::predict(
-                        current_cell, sys_ref, ws, q_poly, q_velocity, 
-                        obs_window.inner_radius, obs_window.outer_radius, custom_cell_dt
+                        current_cell, sys_ref, ws, q_poly, q_velocity,
+                        obs_window.inner_radius, obs_window.outer_radius, custom_cell_dt,
                     );
 
-                    let update_result = if schema.translation {
+                    let update_result = if schema.translation && I::USES_SPATIAL_ADVECTION {
                         LightweightKalmanFilter::update_with_translation(
-                            current_cell, &schema, obs_window, core_window, intake_ref.sensor(), 
-                            &policy, &non_linear_policy, ws, model_ws, custom_cell_dt
+                            current_cell, &schema, obs_window, core_window, intake_ref.sensor(),
+                            &policy, &non_linear_policy, ws, model_ws, custom_cell_dt,
                         )
                     } else {
                         LightweightKalmanFilter::update(
-                            current_cell, &schema, intake_ref.sensor(), 
-                            &policy, obs_window, ws, model_ws
+                            current_cell, &schema, intake_ref.sensor(),
+                            &policy, obs_window, core_window, ws, model_ws,
                         )
                     };
 
@@ -339,7 +351,7 @@ where
                         Err(e) => {
                             println!("Warning: Spatial record index {} update failed. Error: {:?}", record_idx, e);
                             telemetry_writer.write_cell_telemetry(record_idx, TelemetryRecord::default());
-                            tracker.inc_convergence_failure(); 
+                            tracker.inc_convergence_failure();
                         }
                     }
                 }

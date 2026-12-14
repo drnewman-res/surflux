@@ -3,9 +3,9 @@ use nalgebra::{DMatrix, DVector, Matrix2, MatrixView, VectorView, Dyn};
 use crate::kernels::{GeomorphicStateView, ParameterRequest, ReferenceFrame};
 
 use lightweight_statemodel::linear_algebra::{InPlaceDeterminant, InPlaceSymmetricEigen};
-use lightweight_statemodel::KinematicSurfaceSchema;
+use lightweight_statemodel::SurfaceModelSchema;
 
-const ENTROPY_FLOOR: f64 = -50.0;
+const ENTROPY_FLOOR: f64 = f64::NAN;//-50.0;
 const HALF_LN_2PI_E: f64 = 1.4189385332046727; // 0.5 * ln(2 * pi * e)
 const LN_DET_FLOOR: f64 = -34.538776394910684; // ln(1e-15)
 
@@ -27,7 +27,7 @@ pub enum CovariancePartition {
 impl CovariancePartition {
     /// Resolves `(start_idx, length)` for multi-dimensional covariance blocks.
     #[inline]
-    pub fn resolve_block_bounds(&self, schema: &KinematicSurfaceSchema) -> Option<(usize, usize)> {
+    pub fn resolve_block_bounds(&self, schema: &SurfaceModelSchema) -> Option<(usize, usize)> {
         let n_spatial = schema.calculate_spatial_terms_count();
         let total_dim = schema.calculate_total_state_dimension();
 
@@ -55,7 +55,7 @@ impl CovariancePartition {
         &self,
         x: &'a DVector<f64>,
         p: &'a DMatrix<f64>,
-        schema: &KinematicSurfaceSchema,
+        schema: &SurfaceModelSchema,
     ) -> Option<(VectorView<'a, f64, Dyn>, MatrixView<'a, f64, Dyn, Dyn>)> {
         let (start_idx, length) = self.resolve_block_bounds(schema)?;
         Some((
@@ -86,15 +86,16 @@ pub fn calculate_vertical_displacement_probability(view: &GeomorphicStateView) -
 
 #[inline(always)]
 fn calculate_partition_entropy(view: &GeomorphicStateView, partition: CovariancePartition) -> f64 {
-    if let Some((_, sub_p)) = partition
-        .extract_sub_view(&view.cell.x, &view.cell.p, &view.schema)
-    {
+    let ws = &mut *view.ws.borrow_mut();
+    view.ensure_pure_frame_in_workspace(ws);
+
+    if let Some((_, sub_p)) = partition.extract_sub_view(&ws.frame_x, &ws.frame_p, &view.schema) {
         let length = sub_p.nrows();
-        let ws = &mut *view.ws.borrow_mut();
         ws.scratch_mat.view_mut((0, 0), (length, length)).copy_from(&sub_p);
 
+        let ln_det_floor = (length as f64) * LN_DET_FLOOR;
         if let Ok(ln_det) = InPlaceDeterminant::log_abs_determinant(&mut ws.scratch_mat, &mut ws.pivots, length) {
-            if ln_det > LN_DET_FLOOR {
+            if ln_det > ln_det_floor {
                 return (length as f64) * HALF_LN_2PI_E + 0.5 * ln_det;
             }
         }
@@ -112,14 +113,17 @@ pub fn calculate_shape_tier_entropy(view: &GeomorphicStateView, order: usize) ->
     calculate_partition_entropy(view, CovariancePartition::Shape { order })
 }
 
-#[inline(always)]
+#[inline]
 pub fn calculate_constant_tier_entropy(view: &GeomorphicStateView, order: usize) -> f64 {
+    let ws = &mut *view.ws.borrow_mut();
+    view.ensure_pure_frame_in_workspace(ws);
+
     if let Some((_, sub_p)) = (CovariancePartition::Constant { order })
-        .extract_sub_view(&view.cell.x, &view.cell.p, &view.schema)
+        .extract_sub_view(&ws.frame_x, &ws.frame_p, &view.schema)
     {
-        let variance = sub_p[(0, 0)];
-        if variance > 1e-12 {
-            return HALF_LN_2PI_E + 0.5 * variance.ln();
+        let p_c = sub_p[(0, 0)];
+        if p_c > 1e-15 {
+            return HALF_LN_2PI_E + 0.5 * p_c.ln();
         }
     }
     ENTROPY_FLOOR
@@ -180,6 +184,20 @@ pub fn calculate_error_ellipse_azimuth(view: &GeomorphicStateView) -> f64 {
     0.0
 }
 
+#[inline(always)]
+pub fn calculate_velocity_coherence(view: &GeomorphicStateView) -> f64 {
+    if let Some((vx_idx, _)) = view.schema.get_translation_velocity_indices() {
+        let p_xx = view.cell.p[(vx_idx, vx_idx)];
+        let p_yy = view.cell.p[(vx_idx + 1, vx_idx + 1)];
+        let p_xy = view.cell.p[(vx_idx, vx_idx + 1)];
+
+        if p_xx > 1e-12 && p_yy > 1e-12 {
+            return p_xy.abs() / (p_xx * p_yy).sqrt();
+        }
+    }
+    0.0
+}
+
 // MUTUAL INFORMATION & COUPLING DIAGNOSTICS
 
 /// ## Intercept-to-Shape Mutual Information: `MI = h(C) + h(S) - h(T)`
@@ -193,6 +211,63 @@ pub fn calculate_constant_to_shape_cross_talk(view: &GeomorphicStateView, order:
         return 0.0;
     }
     (h_c + h_s - h_t).max(0.0)
+}
+
+/// Computes Shannon differential entropy of the joint `(vx, vy) U Shape(order)` covariance block
+/// (`(S + 1) × (S + 1)`) for arbitrary kinematic orders with zero heap allocations.
+pub fn calculate_joint_velocity_shape_entropy(view: &GeomorphicStateView, order: usize) -> f64 {
+    let schema = &view.schema;
+    let Some((vx_idx, _)) = schema.get_translation_velocity_indices() else {
+        return ENTROPY_FLOOR;
+    };
+    let Some((shape_start, shape_len)) = (CovariancePartition::Shape { order }).resolve_block_bounds(schema) else {
+        return ENTROPY_FLOOR;
+    };
+
+    let joint_dim = shape_len + 2;
+    let ws = &mut *view.ws.borrow_mut();
+    if ws.scratch_mat.nrows() < joint_dim || ws.scratch_mat.ncols() < joint_dim {
+        return ENTROPY_FLOOR;
+    }
+    view.ensure_pure_frame_in_workspace(ws);
+
+    let p = &ws.frame_p;
+    let mut sub = ws.scratch_mat.view_mut((0, 0), (joint_dim, joint_dim));
+
+    // Top-left (shape_len × shape_len): Shape(order) covariance block
+    sub.view_mut((0, 0), (shape_len, shape_len))
+        .copy_from(&p.view((shape_start, shape_start), (shape_len, shape_len)));
+
+    // Bottom-right (2 × 2): Velocity covariance block
+    sub.view_mut((shape_len, shape_len), (2, 2))
+        .copy_from(&p.view((vx_idx, vx_idx), (2, 2)));
+
+    // Top-right & Bottom-left: Cross-covariance blocks between Shape(order) and Velocity
+    let cross_sv = p.view((shape_start, vx_idx), (shape_len, 2));
+    sub.view_mut((0, shape_len), (shape_len, 2)).copy_from(&cross_sv);
+    sub.view_mut((shape_len, 0), (2, shape_len)).copy_from(&cross_sv.transpose());
+
+    let ln_det_floor = (joint_dim as f64) * LN_DET_FLOOR;
+    if let Ok(ln_det) = InPlaceDeterminant::log_abs_determinant(&mut ws.scratch_mat, &mut ws.pivots, joint_dim) {
+        if ln_det > ln_det_floor {
+            return (joint_dim as f64) * HALF_LN_2PI_E + 0.5 * ln_det;
+        }
+    }
+
+    ENTROPY_FLOOR
+}
+
+/// ## Velocity-Shape Mutual Information: `MI = h(V) + h(S_1) - h(T_1)`
+#[inline(always)]
+pub fn calculate_advection_to_shape_cross_talk(view: &GeomorphicStateView) -> f64 {
+    let h_v = calculate_planar_velocity_entropy(view);
+    let h_s = calculate_shape_tier_entropy(view, 1);
+    let h_joint = calculate_joint_velocity_shape_entropy(view, 1);
+
+    if h_v <= ENTROPY_FLOOR || h_s <= ENTROPY_FLOOR || h_joint <= ENTROPY_FLOOR {
+        return 0.0;
+    }
+    (h_v + h_s - h_joint).max(0.0)
 }
 
 /// ## Normalized Parameter Cross-Talk Coupling Ratio ([0.0, 1.0])
@@ -219,6 +294,46 @@ pub fn calculate_intra_tier_coupling_norm(view: &GeomorphicStateView, order: usi
             }
         }
         return off_diag_sq.sqrt() / total_norm;
+    }
+    0.0
+}
+
+/// ## Advection-to-Deformation Leakage Index
+/// Quantifies the volume of unresolvable cross-talk leaking between horizontal translation 
+/// vectors (vx, vy) and internal material shape morphing components (dot_r, dot_s, dot_t).
+#[inline(always)]
+pub fn calculate_advection_leakage_index(view: &GeomorphicStateView) -> f64 {
+    let shape_partition = CovariancePartition::Shape { order: 1 };
+    let velocity_partition = CovariancePartition::Velocity;
+
+    let p_shape = shape_partition.extract_sub_view(&view.cell.x, &view.cell.p, &view.schema).map(|(_, p)| p);
+    let p_vel = velocity_partition.extract_sub_view(&view.cell.x, &view.cell.p, &view.schema).map(|(_, p)| p);
+
+    if let (Some(sub_shape), Some(sub_vel)) = (p_shape, p_vel) {
+        let n_shape = sub_shape.nrows();
+        let n_vel = sub_vel.nrows();
+        
+        if let Some((shape_start, _)) = shape_partition.resolve_block_bounds(&view.schema) {
+            if let Some((vel_start, _)) = velocity_partition.resolve_block_bounds(&view.schema) {
+                let mut cross_norm_sq = 0.0;
+                
+                // Evaluate off-diagonal Frobenius norm
+                for r in 0..n_vel {
+                    for c in 0..n_shape {
+                        let val = view.cell.p[(vel_start + r, shape_start + c)];
+                        cross_norm_sq += val * val;
+                    }
+                }
+                
+                let norm_shape = sub_shape.norm();
+                let norm_vel = sub_vel.norm();
+                let denominator = norm_shape * norm_vel;
+                
+                if denominator > 1e-12 {
+                    return cross_norm_sq.sqrt() / denominator;
+                }
+            }
+        }
     }
     0.0
 }
@@ -263,7 +378,8 @@ pub fn calculate_vertical_displacement_uncertainty(
 ///
 /// Computes exact first-principles Jacobian error propagation `sqrt(J^T * P * J)`
 /// over the cell footprint `[-omega_x, omega_x] x [-omega_y, omega_y]` across all
-/// active kinematic orders `1..=K`.
+/// active kinematic orders `1..=K`, expanding `(D/Dt - v . grad)^k` for all `k >= 1`
+/// when `frame == ReferenceFrame::Eulerian` and advection is active.
 #[inline]
 pub fn calculate_volumetric_displacement_uncertainty(
     view: &GeomorphicStateView,
@@ -284,16 +400,6 @@ pub fn calculate_volumetric_displacement_uncertainty(
     j_vec.fill(0.0);
 
     let unwind_advection = frame == ReferenceFrame::Eulerian && view.schema.translation;
-    let (vx_idx, vy_idx, vx, vy) = if unwind_advection {
-        if let Some((vxi, vyi)) = view.schema.get_translation_velocity_indices() {
-            (Some(vxi), Some(vyi), view.coefficient(vxi), view.coefficient(vyi))
-        } else {
-            (None, None, 0.0, 0.0)
-        }
-    } else {
-        (None, None, 0.0, 0.0)
-    };
-
     let mut dt_pow_over_fact = 1.0;
 
     for k in 1..=kin_order {
@@ -313,23 +419,22 @@ pub fn calculate_volumetric_displacement_uncertainty(
                     * (4.0 * pow_wx * pow_wy)
                     / (((2 * m + 1) * (2 * n + 1)) as f64);
 
-                if let Some((_, idx, _)) = view.schema.evaluate_derivative_term(&view.cell.x, 2 * m, 2 * n, k) {
-                    j_vec[idx] += coeff_weight;
-                }
+                if unwind_advection {
+                    let deriv_weight = coeff_weight
+                        / (SurfaceModelSchema::factorial(2 * m)
+                            * SurfaceModelSchema::factorial(2 * n));
+                    view.schema.accumulate_eulerian_rate_sensitivities(
+                        &view.cell.x,
+                        2 * m,
+                        2 * n,
+                        k,
 
-                if let (Some(vxi), Some(vyi)) = (vx_idx, vy_idx) {
-                    let deriv_weight = coeff_weight / (
-                        (1..=(2 * m)).product::<usize>() as f64 * (1..=(2 * n)).product::<usize>() as f64
+                        |idx, s| j_vec[idx] += deriv_weight * s,
                     );
-
-                    if let Some((gx, gx_idx, gx_scale)) = view.schema.evaluate_derivative_term(&view.cell.x, 2 * m + 1, 2 * n, k) {
-                        j_vec[gx_idx] -= deriv_weight * vx * gx_scale;
-                        j_vec[vxi] -= deriv_weight * gx;
-                    }
-                    if let Some((gy, gy_idx, gy_scale)) = view.schema.evaluate_derivative_term(&view.cell.x, 2 * m, 2 * n + 1, k) {
-                        j_vec[gy_idx] -= deriv_weight * vy * gy_scale;
-                        j_vec[vyi] -= deriv_weight * gy;
-                    }
+                } else if let Some((_, idx, _)) =
+                    view.schema.evaluate_derivative_term(&view.cell.x, 2 * m, 2 * n, k)
+                {
+                    j_vec[idx] += coeff_weight;
                 }
 
                 n += 1;

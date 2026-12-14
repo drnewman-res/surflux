@@ -11,7 +11,7 @@ use statrs::distribution::{ChiSquared, ContinuousCDF};
 
 use lightweight_statemodel::linear_algebra::InPlaceLUP;
 use lightweight_statemodel::state_models::LightweightStateModel;
-use lightweight_statemodel::system_models::KinematicSurfaceSchema;
+use lightweight_statemodel::system_models::SurfaceModelSchema;
 use lightweight_statemodel::telemetry::TelemetryRecord;
 
 use uncertainty::CovariancePartition;
@@ -52,23 +52,29 @@ pub enum ParameterRequest {
 }
 
 pub struct GeomorphicWorkspace {
-    /// Scratch matrix for in-place LUP factorizations and determinants (sized D x D).
     pub scratch_mat: nalgebra::DMatrix<f64>,
-    /// Scratch vector for in-place linear system solves (sized D).
     pub scratch_vec: nalgebra::DVector<f64>,
-    /// Scratch Jacobian vector for Eulerian 1-D error propagation (sized D).
     pub jacobian_vec: nalgebra::DVector<f64>,
-    /// Pivot indices for `InPlaceLUP` and `InPlaceDeterminant` (sized D).
     pub pivots: Vec<usize>,
+    pub frame_x: nalgebra::DVector<f64>,
+    pub frame_p: nalgebra::DMatrix<f64>,
+    pub frame_j: nalgebra::DMatrix<f64>,
+    pub frame_tmp: nalgebra::DMatrix<f64>,
+    pub cached_frame: Option<ReferenceFrame>,
 }
 
 impl GeomorphicWorkspace {
-    pub fn new(total_dim: usize) -> Self {
+    pub fn new(max_dim: usize) -> Self {
         Self {
-            scratch_mat: nalgebra::DMatrix::zeros(total_dim, total_dim),
-            scratch_vec: nalgebra::DVector::zeros(total_dim),
-            jacobian_vec: nalgebra::DVector::zeros(total_dim),
-            pivots: vec![0; total_dim],
+            scratch_mat: nalgebra::DMatrix::zeros(max_dim, max_dim),
+            scratch_vec: nalgebra::DVector::zeros(max_dim),
+            jacobian_vec: nalgebra::DVector::zeros(max_dim),
+            pivots: vec![0; max_dim],
+            frame_x: nalgebra::DVector::zeros(max_dim),
+            frame_p: nalgebra::DMatrix::zeros(max_dim, max_dim),
+            frame_j: nalgebra::DMatrix::zeros(max_dim, max_dim),
+            frame_tmp: nalgebra::DMatrix::zeros(max_dim, max_dim),
+            cached_frame: None,
         }
     }
 }
@@ -76,7 +82,7 @@ impl GeomorphicWorkspace {
 pub struct GeomorphicStateView<'a> {
     pub cell: &'a LightweightStateModel,
     pub ws: &'a RefCell<GeomorphicWorkspace>,
-    pub schema: KinematicSurfaceSchema,
+    pub schema: SurfaceModelSchema,
     pub dt: f64,
     pub pixel_scale_x: f64,
     pub pixel_scale_y: f64,
@@ -89,7 +95,7 @@ impl<'a> GeomorphicStateView<'a> {
     pub fn new(
         cell: &'a LightweightStateModel, 
         ws: &'a RefCell<GeomorphicWorkspace>,
-        schema: KinematicSurfaceSchema, 
+        schema: SurfaceModelSchema, 
         dt: f64, 
         pixel_scale_x: f64,
         pixel_scale_y: f64,
@@ -175,63 +181,85 @@ impl<'a> GeomorphicStateView<'a> {
     /// 
     /// Evaluates individual or joint block changes against background tracking 
     /// uncertainties using the inverse Chi-squared cumulative distribution function.
-    #[inline(always)]
     pub fn calculate_nees_probability(&self, subset: CovariancePartition) -> f64 {
-        if let CovariancePartition::Individual(request) = subset {
-            let (value, variance) = match request {
-                ParameterRequest::Kinematic { x_order, y_order, k_order, frame, .. } => {
-                    if frame == ReferenceFrame::Eulerian && self.schema.translation {
-                        self.schema.evaluate_eulerian_rate_with_variance(
-                            &self.cell.x, &self.cell.p, x_order, y_order, k_order,
-                        )
-                    } else if let Some((raw_val, idx, scale)) = self
-                        .schema
-                        .evaluate_derivative_term(&self.cell.x, x_order, y_order, k_order)
-                    {
-                        (raw_val, scale * scale * self.cell.p[(idx, idx)])
-                    } else {
-                        return 0.0;
+        if let CovariancePartition::Individual(req) = subset {
+            let (val, var) = match req {
+                ParameterRequest::Derivative { x_order, y_order, frame } => {
+                    match frame {
+                        ReferenceFrame::Eulerian => {
+                            if let Some((v, idx, scale)) = self.schema.evaluate_derivative_term(&self.cell.x, x_order, y_order, 0) {
+                                (v, scale * scale * self.cell.p[(idx, idx)])
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        }
+                        ReferenceFrame::Lagrangian => {
+                            let ws = &mut *self.ws.borrow_mut();
+                            self.schema.project_hybrid_to_lagrangian_in_place(
+                                &self.cell.x,
+                                &self.cell.p,
+                                self.dt,
+                                &mut ws.frame_x,
+                                &mut ws.frame_p,
+                                &mut ws.frame_j,
+                                &mut ws.frame_tmp,
+                            );
+                            if let Some((v, idx, scale)) = self.schema.evaluate_derivative_term(&ws.frame_x, x_order, y_order, 0) {
+                                (v, scale * scale * ws.frame_p[(idx, idx)])
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        }
                     }
                 }
-
+                ParameterRequest::Kinematic { x_order, y_order, k_order, frame, .. } => {
+                    if frame == ReferenceFrame::Eulerian && self.schema.translation {
+                        self.schema.evaluate_eulerian_rate_with_variance(&self.cell.x, &self.cell.p, x_order, y_order, k_order)
+                    } else if let Some((v, idx, scale)) = self.schema.evaluate_derivative_term(&self.cell.x, x_order, y_order, k_order) {
+                        (v, scale * scale * self.cell.p[(idx, idx)])
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
                 ParameterRequest::TranslationX { .. } => {
-                    let Some((vx_idx, _)) = self.schema.get_translation_velocity_indices() else {
-                        return 0.0;
-                    };
-                    (self.coefficient(vx_idx), self.cell.p[(vx_idx, vx_idx)])
+                    if let Some((vx_idx, _)) = self.schema.get_translation_velocity_indices() {
+                        (self.coefficient(vx_idx), self.cell.p[(vx_idx, vx_idx)])
+                    } else {
+                        (0.0, 0.0)
+                    }
                 }
-
                 ParameterRequest::TranslationY { .. } => {
-                    let Some((_, vy_idx)) = self.schema.get_translation_velocity_indices() else {
-                        return 0.0;
-                    };
-                    (self.coefficient(vy_idx), self.cell.p[(vy_idx, vy_idx)])
+                    if let Some((_, vy_idx)) = self.schema.get_translation_velocity_indices() {
+                        (self.coefficient(vy_idx), self.cell.p[(vy_idx, vy_idx)])
+                    } else {
+                        (0.0, 0.0)
+                    }
                 }
-
-                // Atemporal derivatives carry no meaningful change-rate probability signal
-                ParameterRequest::Derivative { .. } => return 0.0,
             };
 
-            if variance > 1e-12 {
-                let epsilon = (value * value) / variance;
-                if let Ok(chi) = ChiSquared::new(1.0) {
-                    return chi.cdf(epsilon);
-                }
+            if var <= 1e-18 || var.is_nan() || val.is_nan() {
+                return 0.0;
+            }
+            let epsilon = (val * val) / var;
+            if let Ok(chi) = ChiSquared::new(1.0) {
+                return chi.cdf(epsilon);
             }
             return 0.0;
         }
 
-        // Joint multi-parameter block NEES via zero-allocation InPlaceLUP
-        if let Some((sub_x, sub_p)) = subset.extract_sub_view(&self.cell.x, &self.cell.p, &self.schema) {
+        // Joint multi-parameter block NEES via zero-allocation InPlaceLUP in `self.frame`
+        let ws = &mut *self.ws.borrow_mut();
+        self.ensure_pure_frame_in_workspace(ws);
+
+        if let Some((sub_x, sub_p)) = subset.extract_sub_view(&ws.frame_x, &ws.frame_p, &self.schema) {
             let length = sub_x.len();
-            let ws = &mut *self.ws.borrow_mut();
 
             ws.scratch_mat.view_mut((0, 0), (length, length)).copy_from(&sub_p);
             let mut rhs = ws.scratch_vec.rows_mut(0, length);
             rhs.copy_from(&sub_x);
 
             if InPlaceLUP::factorize(&mut ws.scratch_mat, &mut ws.pivots, length).is_ok() {
-                InPlaceLUP::solve_vector(&ws.scratch_mat, &ws.pivots, length, &mut rhs);
+                InPlaceLUP::solve_vector(&ws.scratch_mat, &mut ws.pivots, length, &mut rhs);
                 let epsilon = sub_x.dot(&rhs);
                 if !epsilon.is_nan() && epsilon > 0.0 {
                     if let Ok(chi) = ChiSquared::new(length as f64) {
@@ -271,17 +299,59 @@ impl<'a> GeomorphicStateView<'a> {
             });
 
             if integrate_dt {
-                const FACTORIAL_LUT: [f64; 8] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0];
-                let factorial = if k_order < 8 {
-                    FACTORIAL_LUT[k_order]
-                } else {
-                    (1..=k_order).product::<usize>() as f64
-                };
+                let factorial = SurfaceModelSchema::factorial(k_order);
                 val * (self.dt.powi(k_order as i32) / factorial)
             } else {
                 val
             }
         }
+    }
+
+    #[inline]
+    pub fn ensure_pure_frame_in_workspace(&self, ws: &mut GeomorphicWorkspace) {
+        self.ensure_frame_in_workspace(ws, self.frame);
+    }
+
+    #[inline]
+    pub fn ensure_frame_in_workspace(
+        &self,
+        ws: &mut GeomorphicWorkspace,
+        target_frame: ReferenceFrame,
+    ) {
+        if ws.cached_frame == Some(target_frame) {
+            return;
+        }
+
+        if !self.schema.translation {
+            ws.frame_x.copy_from(&self.cell.x);
+            ws.frame_p.copy_from(&self.cell.p);
+        } else {
+            match target_frame {
+                ReferenceFrame::Eulerian => {
+                    self.schema.project_hybrid_to_eulerian_in_place(
+                        &self.cell.x,
+                        &self.cell.p,
+                        &mut ws.frame_x,
+                        &mut ws.frame_p,
+                        &mut ws.frame_j,
+                        &mut ws.frame_tmp,
+                    );
+                }
+                ReferenceFrame::Lagrangian => {
+                    self.schema.project_hybrid_to_lagrangian_in_place(
+                        &self.cell.x,
+                        &self.cell.p,
+                        self.dt,
+                        &mut ws.frame_x,
+                        &mut ws.frame_p,
+                        &mut ws.frame_j,
+                        &mut ws.frame_tmp,
+                    );
+                }
+            }
+        }
+
+        ws.cached_frame = Some(target_frame);
     }
 
     /// ## Local Topographic Gradient Vector (The Jacobian)

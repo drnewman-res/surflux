@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use memmap2::MmapMut;
 
-use lightweight_statemodel::system_models::KinematicSurfaceSchema;
+use lightweight_statemodel::system_models::SurfaceModelSchema;
 use lightweight_statemodel::state_models::LightweightStateModel;
 use crate::state_io::layout_header::ArrayLayoutHeader;
 use super::StorageError;
@@ -38,7 +38,7 @@ impl MemoryMappedStateArray {
         path: P,
         width: u64,
         height: u64,
-        order: KinematicSurfaceSchema,
+        order: SurfaceModelSchema,
         timestamp: i64,
         spacing_x: f64,
         spacing_y: f64,

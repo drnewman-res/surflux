@@ -18,7 +18,7 @@ use lightweight_statemodel::observation_models::{
     DualApertureWindow, ElevationSensorModel, LidarSensorModel, ObservationModel,
 };
 use lightweight_statemodel::state_models::LightweightStateModel;
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 use state_array::StateFileSpace;
@@ -32,8 +32,8 @@ use app_commands::{
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-fn seed_env(state_dim: usize, obs_count: usize) -> (KinematicSurfaceSchema, LightweightStateModel, FilterWorkspace) {
-    let schema = KinematicSurfaceSchema {
+fn seed_env(state_dim: usize, obs_count: usize) -> (SurfaceModelSchema, LightweightStateModel, FilterWorkspace) {
+    let schema = SurfaceModelSchema {
         polynomial_order: 2,
         kinematic_order: 1,
         translation: true,

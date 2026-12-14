@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher};
 
 use crate::state_io::StorageError;
 
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::telemetry::{TelemetryRecord};
 
 /// Strict maximum binary sector boundary allocation envelope for database headers.
@@ -190,8 +190,8 @@ impl ArrayLayoutHeader {
     }
 
     #[inline]
-    pub fn extract_order_blueprint(&self) -> KinematicSurfaceSchema {
-        KinematicSurfaceSchema {
+    pub fn extract_order_blueprint(&self) -> SurfaceModelSchema {
+        SurfaceModelSchema {
             polynomial_order: self.polynomial_order as usize,
             kinematic_order: self.kinematic_order as usize,
             translation: self.translation_flag == 1,

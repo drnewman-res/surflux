@@ -59,6 +59,29 @@ pub trait ObservationModel {
         model_ws: &mut Self::ModelWorkspace,
         active_dim: usize,
     );
+
+    /// Which kinematic layer's polynomial block this sensor directly observes:
+    /// `0` for position/elevation (DEM, LiDAR), `1` for velocity/rate (InSAR).
+    #[inline]
+    fn observed_layer(&self) -> usize {
+        0
+    }
+
+    /// Whether this sensor can cold-start (`Uninitialized`) cells via spatial WLS.
+    /// Returns `true` for absolute elevation sensors (DEM, LiDAR) and `false` for rate sensors (InSAR).
+    #[inline]
+    fn can_initialize(&self) -> bool {
+        true
+    }
+
+    /// Optional hook to unwrap 2*PI phase ambiguities on innovation residuals `y = z - H*x_prior`.
+    #[inline]
+    fn post_process_innovation(
+        &self,
+        _valid_mask: &DVector<bool>,
+        _innovation: &mut DVector<f64>,
+        _active_dim: usize,
+    ) {}
 }
 
 /// # Aperture Mode Toggle
@@ -92,7 +115,7 @@ impl ApertureMode {
         }
     }
 
-    /// Verifies if the selected aperture satisfies rank requirements
+    /// Verifies if the selected aperture satisfies both observation count
     #[inline(always)]
     pub fn verify_rank_conditioning(&self, obs_window: &DualApertureWindow, required_spatial_terms: usize) -> bool {
         let valid_nodes = match self {

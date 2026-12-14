@@ -8,7 +8,7 @@ use crate::ArrayLayoutHeader;
 use super::vincenty::EllipsoidParams;
 
 use lightweight_statemodel::observation_models::{DualApertureWindow, ApertureMode};
-use lightweight_statemodel::system_models::KinematicSurfaceSchema;
+use lightweight_statemodel::system_models::SurfaceModelSchema;
 
 /// Manages GeoTIFF file parsing.
 pub struct SharedRasterData {
@@ -352,7 +352,7 @@ impl SharedRasterData {
 
     pub fn verify_raster_policy_bounds(
         &self,
-        schema: &KinematicSurfaceSchema,
+        schema: &SurfaceModelSchema,
         radius_meters: f64,
     ) -> Result<(), String> {
         let terms_needed = schema.calculate_spatial_terms_count();

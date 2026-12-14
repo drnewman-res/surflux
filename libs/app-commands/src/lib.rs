@@ -4,7 +4,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use chrono::NaiveDateTime;
 use serde::{Serialize, Deserialize};
 
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
 use lightweight_statemodel::observation_models::{ElevationSensorModel, LidarSensorModel};
 
@@ -265,7 +265,7 @@ pub fn execute_create(
     args: CreateArgs,
     tracker: ArrayProcessingTracker,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let schema = KinematicSurfaceSchema {
+    let schema = SurfaceModelSchema {
         polynomial_order: args.poly_order,
         kinematic_order: args.kin_order,
         translation: args.translation,

@@ -32,7 +32,7 @@ impl ZarrTileScratch {
         tile_cells: usize,
         dim: usize,
         tel_channels: usize,
-        blueprint: &lightweight_statemodel::KinematicSurfaceSchema,
+        blueprint: &lightweight_statemodel::SurfaceModelSchema,
     ) -> Self {
         Self {
             s_tile: vec![f32::NAN; tile_cells * dim],
@@ -463,7 +463,7 @@ impl ZarrStateExporter {
             .ok_or("Root group is missing the custom interop_header_json attributes tag.")?;
         let meta: InteropMetadata = serde_json::from_value(json_meta.clone())?;
 
-        let schema = lightweight_statemodel::KinematicSurfaceSchema {
+        let schema = lightweight_statemodel::SurfaceModelSchema {
             polynomial_order: meta.polynomial_order as usize,
             kinematic_order: meta.kinematic_order as usize,
             translation: meta.translation_flag != 0,

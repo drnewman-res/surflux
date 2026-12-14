@@ -1,6 +1,6 @@
 use nalgebra::{DMatrix, DVector};
 use thiserror::Error;
-use crate::system_models::KinematicSurfaceSchema;
+use crate::system_models::SurfaceModelSchema;
 
 /// Structural errors related to state-space initialization and bounds.
 #[derive(Error, Debug, PartialEq, Clone, Copy)]
@@ -35,8 +35,8 @@ impl LightweightStateModel {
     }
 
     /// Schema constructor allocates the correct memory dimensions 
-    /// from a `KinematicSurfaceSchema`` description.
-    pub fn from_schema(schema: &KinematicSurfaceSchema) -> Self {
+    /// from a KinematicSurfaceSchema description.
+    pub fn from_schema(schema: &SurfaceModelSchema) -> Self {
         let dim = schema.calculate_total_state_dimension();
         Self {
             x: DVector::zeros(dim),

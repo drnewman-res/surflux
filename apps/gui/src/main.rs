@@ -16,7 +16,7 @@ use geomorphic_analysis::{
 };
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 use state_array::{MemoryMappedStateArray, StateFileSpace};
-use lightweight_statemodel::{EstimationPolicy, KinematicSurfaceSchema, NonLinearPolicy, TimeScale};
+use lightweight_statemodel::{EstimationPolicy, SurfaceModelSchema, NonLinearPolicy, TimeScale};
 
 mod colors;
 mod text;
@@ -27,7 +27,7 @@ use text::TextPrintScale;
 /// Cached metadata from an attached `.lsma` state database header.
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveDbMetadata {
-    pub schema: KinematicSurfaceSchema,
+    pub schema: SurfaceModelSchema,
     pub grid_width: u64,
     pub grid_height: u64,
     pub total_cells: u64,
@@ -669,7 +669,7 @@ impl SurfluxGuiApp {
                 let h = self.array_height.unwrap();
                 let spacing = self.array_spacing.unwrap();
 
-                let created_schema = KinematicSurfaceSchema {
+                let created_schema = SurfaceModelSchema {
                     polynomial_order: self.poly_order,
                     kinematic_order: self.kin_order,
                     translation: self.translation,
@@ -2052,7 +2052,7 @@ impl SurfluxGuiApp {
 
     fn draw_geomorphic_parameter_tree(
         ui: &mut egui::Ui,
-        schema_opt: Option<&KinematicSurfaceSchema>,
+        schema_opt: Option<&SurfaceModelSchema>,
         selected_requests: &mut std::collections::HashSet<ExportRasterRequest>,
         default_frame: ReferenceFrame,
         default_weighted: bool,
@@ -2139,7 +2139,7 @@ impl SurfluxGuiApp {
     fn draw_parameter_selection_row(
         ui: &mut egui::Ui,
         param: GeomorphicParameter,
-        schema_opt: Option<&KinematicSurfaceSchema>,
+        schema_opt: Option<&SurfaceModelSchema>,
         selected_requests: &mut std::collections::HashSet<ExportRasterRequest>,
         default_frame: ReferenceFrame,
         default_weighted: bool,
