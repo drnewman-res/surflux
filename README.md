@@ -22,6 +22,7 @@ SurFlux decouples state modelling, out-of-core binary persistence, and geomorpho
   [ MULTI-TEMPORAL TOPOGRAPHIC SURVEYS ]
    - Airborne / TLS LiDAR (.las / .laz)
    - Gridded DEM Rasters (.tif)
+   - Differential InSAR Displacement Rasters (.tif, update-only)
                  │
                  ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -57,7 +58,7 @@ SurFlux decouples state modelling, out-of-core binary persistence, and geomorpho
 | :--- | :--- | :--- |
 | **`surflux-cli`** | Binary | Command-line interface (`create`, `update`, `analyze`, `export`, `import`, `list-layers`, `list-formats`). |
 | **`surflux`** | Binary | Interactive desktop graphical user interface (GUI) for workflow configuration and inspection. |
-| **`state-array`** | Library | Multi-sensor ingestion (`SharedRasterData`, `SharedLidarData`), `StateFileSpace` management, lock-free `.lsma`/`.ltma` `mmap` storage, and worker thread pools. |
+| **`state-array`** | Library | Multi-sensor ingestion (`SharedRasterData`, `SharedLidarData`, `SharedInsarData`), StateFileSpace management, lock-free .lsma/.ltma mmap storage, and worker thread pools. |
 | **`state-array-codecs`** | Library | Bidirectional archival codecs converting active `.lsma`/`.ltma` databases to and from compressed Zarr and Apache Parquet stores. |
 | **`lightweight-statemodel`** | Library | Zero-allocation linear and non-linear (IEKF) state model core, custom in-place BLAS kernels, SOAR sensor error models, and state recovery. |
 | **`geomorphic-analysis`** | Library | Single-pass differential geometry, information-theoretic uncertainty, and streaming GeoTIFF export engine. |
@@ -111,6 +112,18 @@ surflux-cli -t 16 update -i site_core.lsma \
   --search-radius 2.5 \
   --sensor-err-z 0.08
 
+# 2b. (Optional) Assimilate a Differential InSAR interferogram between topographic surveys
+surflux-cli -t 16 update -i site_core.lsma \
+  --input-insar ./data/insar_asc_2026.tif \
+  --insar-coherence ./data/insar_coh_2026.tif \
+  --insar-heading-deg 350.0 \
+  --insar-incidence-deg 35.0 \
+  --insar-master-time 2026-01-01T00:00:00 \
+  --survey-time 2026-01-13T00:00:00 \
+  --search-radius 30.0 \
+  --sensor-err-z 0.005 \
+  --correlation-length 150.0
+
 # 3. Extract multi-variant GeoTIFFs in a single memory-mapped pass
 surflux-cli -t 16 analyze -i site_core.lsma \
   -p slopedeg:eulerian slopedeg:lagrangian velocityz:weighted displacedplancurvature:raw
@@ -161,7 +174,12 @@ surflux-cli import -o ./restored/site_core.lsma -i ./archive/site_core.zarr
 `surflux-cli update -i <INPUT_STATE_FILE> [options...]`
 
 * `-i, --input <PATH>`: Path to the existing `.lsma` state database (optional `-o, --output <PATH>` clones the database before updating).
-* `--input-raster <PATH>` / `--input-lidar <PATH>`: Incoming survey GeoTIFF or LAS/LAZ point cloud.
+* `--input-raster <PATH>` / `--input-lidar <PATH>` / `--input-insar <PATH>`: Mutually exclusive incoming survey GeoTIFF DEM, LAS/LAZ point cloud, or Line-of-Sight (LOS) InSAR displacement GeoTIFF (in meters; requires `kinematic_order >= 1` and cells previously initialized by DEM or LiDAR).
+* `--insar-heading-deg <FLOAT>` / `--insar-incidence-deg <FLOAT>`: Right-looking SAR flight azimuth clockwise from North and radar incidence angle from nadir in degrees (required with `--input-insar`; set both to `0.0` for pre-decomposed vertical ortho products).
+* `--insar-master-time <STRING>`: Reference (earlier) SAR acquisition epoch formatted as `YYYY-MM-DDTHH:MM:SS` (required with `--input-insar`; slave epoch uses `--survey-time`).
+* `--insar-coherence <PATH>` / `--insar-coherence-floor <FLOAT>`: Optional co-registered coherence GeoTIFF (`[0.0, 1.0]`) and minimum acceptance threshold (Default: `0.3`).
+* `--insar-datum-offset <FLOAT>`: Constant reference offset in meters subtracted from valid displacement pixels (Default: `0.0`).
+* `--insar-unmodeled-horiz-err <FLOAT>`: Unmodeled horizontal velocity standard deviation (`m / TimeScale`) folded into $\mathbf{R}$ when `--translation` is disabled (Default: `0.005`; overridden to `0.0` when `--translation` is active).
 * `--survey-time <STRING>`: Survey epoch formatted as ISO 8601 `YYYY-MM-DDTHH:MM:SS`.
 * `-r, --search-radius <FLOAT>`: Inner core neighbourhood radius (Default: `1.5`).
 * `--context-radius <FLOAT>`: Extended outer aperture radius for non-linear advection tracking.
@@ -172,7 +190,7 @@ surflux-cli import -o ./restored/site_core.lsma -i ./archive/site_core.zarr
 * `--lm-lambda <FLOAT>`: Levenberg-Marquardt damping regularization parameter (Default: `1e-5`).
 * `--robust <BOOL>` / `--robust-k0 <FLOAT>`: Enables Huber M-estimation outlier inflation and sets threshold $k_0$ (Defaults: `true`, `2.5`).
 * `--adaptive <BOOL>` / `--adaptive-c0 <FLOAT>` / `--adaptive-c1 <FLOAT>`: Enables Yang adaptive covariance fading and sets discrepancy thresholds $c_0, c_1$ (Defaults: `true`, `1.0`, `None`).
-* `--sensor-err-x <FLOAT>` / `--sensor-err-y <FLOAT>` / `--sensor-err-z <FLOAT>`: Sensor standard deviations in meters (Defaults: `0.05`, `0.05`, `0.10`).
+* `--sensor-err-x <FLOAT>` / `--sensor-err-y <FLOAT>` / `--sensor-err-z <FLOAT>`: Sensor standard deviations in meters (Defaults: `0.05`, `0.05`, `0.10`; `--sensor-err-z` sets baseline LOS error for InSAR).
 * `--correlation-length <FLOAT>`: SOAR spatial cross-correlation length in meters (Default: `0.0`).
 
 #### 3. `analyze` - Extract Posterior Geomorphometric & Uncertainty Rasters
@@ -218,6 +236,10 @@ cargo bench -p pipeline_benchmarks --bench profile_alloc
 ```
 
 ---
+
+## Building From Source Code
+
+This project is written in pure Rust. To compile it, first install `rustc` and `cargo` by following the OS-specific instructions on the official Rust installation page (rust-lang.org/tools/install). Note that if you are on Windows, the installer will prompt you to install the Microsoft C++ Build Tools (make sure to select the "Desktop development with C++" workload). Once Rust is set up and your terminal is restarted, clone this repository, navigate into the project directory, and run `cargo build --release` to generate the optimized binary in `target/release/`.
 
 ## License & Citation
 
