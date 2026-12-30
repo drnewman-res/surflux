@@ -6,12 +6,12 @@ use std::fs::remove_file;
 
 use lightweight_statemodel::observation_models::DualApertureWindow;
 use lightweight_statemodel::state_models::LightweightStateModel;
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use state_array::state_io::state_mmap::MemoryMappedStateArray;
 
 /// Generates a dense file large enough (~5 GB for 2500x2500x14D) to exceed standard CPU page caching limits.
 fn setup_massive_baseline_file(path: &PathBuf, grid_dim: u64, active_sample_count: usize) -> MemoryMappedStateArray {
-    let schema = KinematicSurfaceSchema {
+    let schema = SurfaceModelSchema {
         polynomial_order: 2,
         kinematic_order: 1,
         translation: true, // 14 state dimensions (496 bytes/cell)

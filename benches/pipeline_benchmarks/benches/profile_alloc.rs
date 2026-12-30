@@ -144,6 +144,7 @@ fn main() {
             &lidar_sensor,
             &active_policy,
             &window,
+            &mut core_window,
             &mut ws,
             &mut lidar_ws,
         );
@@ -155,6 +156,7 @@ fn main() {
             &raster_sensor,
             &active_policy,
             &window,
+            &mut core_window,
             &mut ws,
             &mut raster_ws,
         );

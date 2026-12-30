@@ -4,7 +4,7 @@ use std::time::Duration;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use tempfile::tempdir;
 
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::observation_models::{ElevationSensorModel, LidarSensorModel};
 use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
 
@@ -25,7 +25,7 @@ fn bench_parallel_worker_pools(c: &mut Criterion) {
     let total_cells = (grid_dim * grid_dim) as usize;
     group.throughput(Throughput::Elements(total_cells as u64));
 
-    let schema = KinematicSurfaceSchema::new(2, 1, false, TimeScale::Days);
+    let schema = SurfaceModelSchema::new(2, 1, false, TimeScale::Days);
 
     group.bench_function("rayon_raster_grid_512x512_12d", |b| {
         let dir = tempdir().unwrap();
@@ -184,7 +184,7 @@ fn bench_rayon_strong_scaling(c: &mut Criterion) {
     let total_cells = (grid_dim * grid_dim) as usize;
     group.throughput(Throughput::Elements(total_cells as u64));
 
-    let schema = KinematicSurfaceSchema::new(2, 1, false, TimeScale::Days);
+    let schema = SurfaceModelSchema::new(2, 1, false, TimeScale::Days);
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("scale_grid.lsma");
     let tel_path = dir.path().join("scale_grid.ltma");

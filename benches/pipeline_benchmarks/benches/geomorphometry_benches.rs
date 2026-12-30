@@ -4,7 +4,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use tempfile::tempdir;
 
 use lightweight_statemodel::state_models::LightweightStateModel;
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::telemetry::TelemetryRecord;
 
 use state_array::state_io::state_mmap::MemoryMappedStateArray;
@@ -20,7 +20,7 @@ fn seed_active_1024_databases(
 ) -> (MemoryMappedStateArray, MemoryMappedTelemetryArray, i64) {
     let grid_dim = 1024u64;
     let total_cells = (grid_dim * grid_dim) as usize;
-    let schema = KinematicSurfaceSchema::new(2, 1, true, TimeScale::Days);
+    let schema = SurfaceModelSchema::new(2, 1, true, TimeScale::Days);
     let init_ts = 1719244800i64;
     let update_ts = init_ts + 86400; // dt = 1.0 day
 
@@ -77,7 +77,7 @@ fn seed_active_1024_databases(
 
 fn select_representative_layers(
     count: usize,
-    _schema: &KinematicSurfaceSchema,
+    _schema: &SurfaceModelSchema,
 ) -> Vec<GeomorphicParameter> {
     // Repeat a single representative spatial derivative parameter
     // Normalized cheap vs. expensive parameter kernels.
@@ -177,7 +177,7 @@ fn bench_posterior_geomorphometry(c: &mut Criterion) {
 
 fn bench_geomorphometry_domain_scaling(c: &mut Criterion) {
     let dir = tempdir().unwrap();
-    let schema = KinematicSurfaceSchema::new(2, 1, true, TimeScale::Days);
+    let schema = SurfaceModelSchema::new(2, 1, true, TimeScale::Days);
     let init_ts = 1719244800i64;
     let update_ts = init_ts + 86400;
 

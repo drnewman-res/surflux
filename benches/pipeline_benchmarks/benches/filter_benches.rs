@@ -2,12 +2,12 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, Criterion, BenchmarkId, Throughput, BatchSize};
 use nalgebra::{DVector};
 use lightweight_statemodel::state_models::LightweightStateModel;
-use lightweight_statemodel::system_models::{KinematicSurfaceSchema, TimeScale};
+use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::lightweight_filter::{FilterWorkspace, LightweightKalmanFilter, EstimationPolicy, NonLinearPolicy};
 use lightweight_statemodel::observation_models::{DualApertureWindow, ObservationModel, ElevationSensorModel};
 
-fn seed_env(state_dim: usize, obs_count: usize) -> (KinematicSurfaceSchema, LightweightStateModel, FilterWorkspace) {
-    let schema = KinematicSurfaceSchema {
+fn seed_env(state_dim: usize, obs_count: usize) -> (SurfaceModelSchema, LightweightStateModel, FilterWorkspace) {
+    let schema = SurfaceModelSchema {
         polynomial_order: 2, kinematic_order: 1, translation: true, time_scale: TimeScale::Days,
     };
     let mut model = LightweightStateModel::from_schema(&schema);
@@ -161,7 +161,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
     let mut model_ws = sensor.create_model_workspace(obs_count);
 
     // Baseline linear KF
-    let lin_schema = KinematicSurfaceSchema {
+    let lin_schema = SurfaceModelSchema {
         polynomial_order: 2,
         kinematic_order: 1,
         translation: false,
@@ -172,6 +172,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
     base_lin_model.p.fill_with_identity();
     base_lin_model.p *= 4.0;
     let mut lin_ws = FilterWorkspace::new(12, obs_count);
+    let mut lin_core_window = DualApertureWindow::new_preallocated(obs_count);
 
     group.bench_function("linear_update_12d", |b| {
         b.iter_batched(
@@ -184,6 +185,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
                         black_box(&sensor),
                         black_box(&policy),
                         black_box(&window),
+                        black_box(&mut lin_core_window),
                         black_box(&mut lin_ws),
                         black_box(&mut model_ws),
                     ),
@@ -194,7 +196,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
         );
     });
 
-    let non_schema = KinematicSurfaceSchema {
+    let non_schema = SurfaceModelSchema {
         polynomial_order: 2,
         kinematic_order: 1,
         translation: true,
@@ -279,6 +281,7 @@ fn bench_soar_sensitivity_tax(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("full_correlated_update_14d", format!("Lc_{}", lc)), &lc, |b, &lc_val| {
             let (schema, mut base_model, mut ws) = seed_env(state_dim, obs_count);
+            let mut core_window = DualApertureWindow::new_preallocated(obs_count);
             base_model.x[0] = 95.0; // Non-zero initial innovation
             let sensor = lightweight_statemodel::observation_models::ElevationSensorModel::new(
                 0.05, 0.05, 0.10, lc_val,
@@ -300,6 +303,7 @@ fn bench_soar_sensitivity_tax(c: &mut Criterion) {
                             black_box(&sensor),
                             black_box(&policy),
                             black_box(&window),
+                            black_box(&mut core_window),
                             black_box(&mut ws),
                             black_box(&mut model_ws),
                         )
