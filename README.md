@@ -58,7 +58,7 @@ SurFlux decouples state modelling, out-of-core binary persistence, and geomorpho
 | :--- | :--- | :--- |
 | **`surflux-cli`** | Binary | Command-line interface (`create`, `update`, `analyze`, `export`, `import`, `list-layers`, `list-formats`). |
 | **`surflux`** | Binary | Interactive desktop graphical user interface (GUI) for workflow configuration and inspection. |
-| **`state-array`** | Library | Multi-sensor ingestion (`SharedRasterData`, `SharedLidarData`, `SharedInsarData`), StateFileSpace management, lock-free .lsma/.ltma mmap storage, and worker thread pools. |
+| **`state-array`** | Library | Multi-sensor ingestion (`SharedRasterData`, `SharedLidarData`), StateFileSpace management, lock-free .lsma/.ltma mmap storage, and worker thread pools. |
 | **`state-array-codecs`** | Library | Bidirectional archival codecs converting active `.lsma`/`.ltma` databases to and from compressed Zarr and Apache Parquet stores. |
 | **`lightweight-statemodel`** | Library | Zero-allocation linear and non-linear (IEKF) state model core, custom in-place BLAS kernels, SOAR sensor error models, and state recovery. |
 | **`geomorphic-analysis`** | Library | Single-pass differential geometry, information-theoretic uncertainty, and streaming GeoTIFF export engine. |
