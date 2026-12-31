@@ -1,6 +1,7 @@
 pub mod raster_window;
 pub mod lidar_window;
 pub mod vincenty;
+pub mod insar_window;
 
 use thiserror::Error;
 

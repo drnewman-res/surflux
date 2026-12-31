@@ -1,8 +1,10 @@
 use rayon::prelude::*;
 
 use lightweight_statemodel::system_models::{SurfaceModelSchema};
-use lightweight_statemodel::observation_models::{ObservationModel, DualApertureWindow, ApertureMode, ElevationSensorModel, LidarSensorModel};
-use lightweight_statemodel::lightweight_filter::{LightweightKalmanFilter, FilterWorkspace, EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::observation_models::{ObservationModel, DualApertureWindow, ApertureMode, ElevationSensorModel, LidarSensorModel, InsarSensorModel};
+use lightweight_statemodel::lightweight_filter::LightweightKalmanFilter;
+use lightweight_statemodel::workspace::FilterWorkspace;
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 use lightweight_statemodel::state_models::LightweightStateModel;
 use lightweight_statemodel::telemetry::TelemetryRecord;
 
@@ -10,6 +12,7 @@ use crate::state_io::state_mmap::{MemoryMappedStateArray, CellRecordStatus};
 use crate::state_io::telemetry_mmap::MemoryMappedTelemetryArray;
 use crate::observations::raster_window::SharedRasterData;
 use crate::observations::lidar_window::SharedLidarData;
+use crate::observations::insar_window::SharedInsarData;
 use super::tracker::ArrayProcessingTracker;
 
 /// # Spatial Intake Type Adapter
@@ -169,6 +172,85 @@ impl<'a> SpatialIntakeAdapter for LidarIntake<'a> {
     }
 }
 
+pub struct InSarIntake<'a> {
+    pub insar: &'a SharedInsarData,
+    pub sensor: &'a InsarSensorModel,
+    pub inner_radius: f64,
+    pub outer_radius: f64,
+}
+
+impl<'a> InSarIntake<'a> {
+    #[inline(always)]
+    fn world_to_raster_indices(&self, center_x: f64, center_y: f64) -> Option<(usize, usize)> {
+        let raster = &self.insar.disp_raster;
+        let col = ((center_x - raster.left_anchor) / raster.pixel_width).round() as isize;
+        let row = ((raster.top_anchor - center_y) / raster.pixel_height).round() as isize;
+
+        if col >= 0
+            && row >= 0
+            && (col as usize) < raster.columns
+            && (row as usize) < raster.rows
+        {
+            Some((col as usize, row as usize))
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a> SpatialIntakeAdapter for InSarIntake<'a> {
+    type Sensor = InsarSensorModel;
+    const IS_DYNAMIC: bool = false;
+    const USES_SPATIAL_ADVECTION: bool = false;
+
+    #[inline(always)]
+    fn sensor(&self) -> &Self::Sensor {
+        self.sensor
+    }
+
+    #[inline(always)]
+    fn has_valid_origin(&self, _cell_x: usize, _cell_y: usize, center_x: f64, center_y: f64) -> bool {
+        match self.world_to_raster_indices(center_x, center_y) {
+            Some((r_col, r_row)) => self.insar.has_valid_origin(r_col, r_row),
+            None => false,
+        }
+    }
+
+    fn inner_capacity(&self, schema: &SurfaceModelSchema) -> usize {
+        let ((min_dx, min_dy), _) = self.insar.metric_resolution_bounds();
+        let rx = (self.inner_radius / min_dx).ceil() as usize;
+        let ry = (self.inner_radius / min_dy).ceil() as usize;
+        ((rx * 2 + 1) * (ry * 2 + 1)).max(schema.calculate_spatial_terms_count())
+    }
+
+    #[inline(always)]
+    fn harvest_window(
+        &self,
+        _cell_x: usize,
+        _cell_y: usize,
+        center_x: f64,
+        center_y: f64,
+        aperture: ApertureMode,
+        window: &mut DualApertureWindow,
+    ) {
+        let (r_col, r_row) = self
+            .world_to_raster_indices(center_x, center_y)
+            .expect("Fatal: Attempted to harvest InSAR window outside raster bounds.");
+
+        self.insar
+            .slice_observation_window(r_col, r_row, self.inner_radius, self.outer_radius, aperture, window)
+            .expect("Fatal: Failed to slice InSAR window segment from memory storage.");
+    }
+
+    fn initial_capacity(&self, _schema: &SurfaceModelSchema) -> usize {
+        // InSAR always updates via linear `ApertureMode::Inner`
+        let ((min_dx, min_dy), _) = self.insar.metric_resolution_bounds();
+        let rx = (self.inner_radius / min_dx).ceil() as usize;
+        let ry = (self.inner_radius / min_dy).ceil() as usize;
+        (rx * 2 + 1) * (ry * 2 + 1)
+    }
+}
+
 struct CachedWorkerScratch {
     state_dim: usize,
     inner_cap: usize,
@@ -280,7 +362,7 @@ where
             }
 
             let current_core_count = ApertureMode::Inner.element_count(obs_window);
-            if I::IS_DYNAMIC && ws.scratch_h.nrows() < current_core_count {
+            if I::IS_DYNAMIC && ws.obs.h.nrows() < current_core_count {
                 tracker.inc_matrix_resize();
                 let buffered_capacity = (current_core_count as f64 * 1.2) as usize;
                 *ws = FilterWorkspace::new(total_state_dim, buffered_capacity);
@@ -332,7 +414,7 @@ where
                     } else {
                         LightweightKalmanFilter::update(
                             current_cell, &schema, intake_ref.sensor(),
-                            &policy, obs_window, core_window, ws, model_ws,
+                            &policy, obs_window, core_window, ws, model_ws, custom_cell_dt
                         )
                     };
 
@@ -455,6 +537,47 @@ impl BlockParallelWorkerPool {
             state_db, telemetry_db, intake, policy, 
             non_linear_policy, q_poly, q_velocity, 
             current_survey_timestamp_seconds, tracker
+        )
+    }
+
+    /// ## Parallel InSAR Rate Workers
+    ///
+    /// Coordinates multi-threaded Line-of-Sight (LOS) displacement rate assimilation
+    /// onto Layer 1 (`n_spatial..2*n_spatial`) vertical velocity polynomials.
+    pub fn process_state_array_insar(
+        state_db: MemoryMappedStateArray,
+        telemetry_db: MemoryMappedTelemetryArray,
+        insar_data: SharedInsarData,
+        sensor_model: InsarSensorModel,
+        policy: EstimationPolicy,
+        non_linear_policy: NonLinearPolicy,
+        q_poly: f64,
+        q_velocity: f64,
+        current_survey_timestamp_seconds: i64,
+        inner_radius: f64,
+        tracker: ArrayProcessingTracker,
+    ) -> Result<(), std::io::Error> {
+        let schema = state_db.header.extract_order_blueprint();
+
+        SharedInsarData::verify_schema_compatibility(&schema)
+            .map_err(|err_msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, err_msg))?;
+
+        insar_data.verify_raster_policy_bounds(&schema, inner_radius)
+            .map_err(|err_msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, err_msg))?;
+
+        insar_data.verify_state_array_alignment(&state_db.header)?;
+
+        let intake = InSarIntake {
+            insar: &insar_data,
+            sensor: &sensor_model,
+            inner_radius,
+            outer_radius: inner_radius,
+        };
+
+        process_spatial_array_backend(
+            state_db, telemetry_db, intake, policy,
+            non_linear_policy, q_poly, q_velocity,
+            current_survey_timestamp_seconds, tracker,
         )
     }
 }
