@@ -10,7 +10,7 @@ use clap::ValueEnum;
 use rayon::ThreadPoolBuilder;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
-use app_commands::{CreateArgs, UpdateArgs, CliTimeScale};
+use app_commands::{CreateArgs, UpdateArgs, UpdateSourceGroup, CliTimeScale};
 use geomorphic_analysis::{
     ExportRasterRequest, GeomorphicParameter, ParameterCategory, ReferenceFrame,
 };
@@ -173,6 +173,15 @@ struct SurfluxGuiApp {
 
     input_raster: Option<PathBuf>,
     input_lidar: Option<PathBuf>,
+    input_insar: Option<PathBuf>,
+
+    insar_coherence: Option<PathBuf>,
+    insar_coherence_floor: f64,
+    insar_datum_offset: f64,
+    insar_heading_deg: f64,
+    insar_incidence_deg: f64,
+    insar_ref_date_raw: String,
+    insar_unmodeled_horiz_err: f64,
     
     survey_date_raw: String,
     timezone_mode: TimeZoneMode,
@@ -212,6 +221,8 @@ struct SurfluxGuiApp {
     adaptive_c0: f32,
     adaptive_enable_reset: bool,
     adaptive_c1: f32,
+    wls_anchor: bool,
+    fim_reset: bool,
     init_p_diag: f32,
 
     selected_requests: std::collections::HashSet<ExportRasterRequest>,
@@ -251,6 +262,15 @@ impl SurfluxGuiApp {
 
             input_raster: None,
             input_lidar: None,
+            input_insar: None,
+
+            insar_coherence: None,
+            insar_coherence_floor: 0.3,
+            insar_datum_offset: 0.0,
+            insar_heading_deg: 0.0,
+            insar_incidence_deg: 0.0,
+            insar_ref_date_raw: current_date_string.clone(),
+            insar_unmodeled_horiz_err: 0.005,
             
             survey_date_raw: current_date_string,
             timezone_mode: TimeZoneMode::LocalSystem,
@@ -290,6 +310,8 @@ impl SurfluxGuiApp {
             adaptive_c0: 1.0,
             adaptive_enable_reset: false,
             adaptive_c1: 3.0,
+            wls_anchor: false,
+            fim_reset: false,
             init_p_diag: 10.0,
 
             selected_requests: std::collections::HashSet::new(),
@@ -333,6 +355,8 @@ impl eframe::App for SurfluxGuiApp {
 
                         self.input_raster = None;
                         self.input_lidar = None;
+                        self.input_insar = None;
+                        self.insar_coherence = None;
                         self.survey_date_raw = Utc::now().format("%Y-%m-%d").to_string();
 
                         if let Some(path) = self.active_db_path.clone() {
@@ -577,7 +601,7 @@ impl SurfluxGuiApp {
                     theme,
                 );
 
-                Self::draw_instrument_noise_block(ui, &mut self.sensor_err_x, &mut self.sensor_err_y, &mut self.sensor_err_z, &mut self.correlation_length, self.input_raster.is_some(), theme);
+                Self::draw_instrument_noise_block(ui, &mut self.sensor_err_x, &mut self.sensor_err_y, &mut self.sensor_err_z, &mut self.correlation_length, self.input_raster.is_some(), false, theme);
             });
             ui.add_space(10.0);
 
@@ -781,19 +805,22 @@ impl SurfluxGuiApp {
             }
             ui.add_space(10.0);
 
+            let db_allows_insar = self
+                .active_db_metadata
+                .map_or(false, |m| m.schema.kinematic_order >= 1);
+            let db_has_advection = self
+                .active_db_metadata
+                .map_or(true, |m| m.schema.translation);
+
+            if !db_allows_insar && self.input_insar.is_some() {
+                self.input_insar = None;
+                self.insar_coherence = None;
+            }
+
             ui.group(|ui| {
                 Self::draw_section_header(ui, "Survey Data Source", theme);
 
-                Self::draw_spatial_source_block(
-                    ui,
-                    &mut self.survey_date_raw,
-                    &mut self.timezone_mode,
-                    &mut self.input_raster,
-                    &mut self.input_lidar,
-                    &mut self.active_raster_pixel_size,
-                    &mut None, &mut None, &mut None, &mut None, &mut None, &mut None,
-                    theme,
-                );
+                self.draw_update_source_block(ui, db_allows_insar, db_has_advection, theme);
 
                 Self::draw_instrument_noise_block(
                     ui,
@@ -801,7 +828,8 @@ impl SurfluxGuiApp {
                     &mut self.sensor_err_y,
                     &mut self.sensor_err_z,
                     &mut self.correlation_length,
-                    self.input_raster.is_some(),
+                    self.input_raster.is_some() || self.input_insar.is_some(),
+                    self.input_insar.is_some(),
                     theme,
                 );
             });
@@ -848,6 +876,8 @@ impl SurfluxGuiApp {
                 &mut self.adaptive_c0,
                 &mut self.adaptive_enable_reset,
                 &mut self.adaptive_c1,
+                &mut self.wls_anchor,
+                &mut self.fim_reset,
                 self.font_preset,
                 self.active_theme,
             );
@@ -876,17 +906,32 @@ impl SurfluxGuiApp {
             }
 
             let parsed_time_res = Self::parse_normalized_utc_time(&self.survey_date_raw, self.timezone_mode);
+            let parsed_ref_res = Self::parse_normalized_utc_time(&self.insar_ref_date_raw, self.timezone_mode);
+
+            let has_any_source = self.input_raster.is_some()
+                || self.input_lidar.is_some()
+                || self.input_insar.is_some();
+
+            let insar_time_invalid = self.input_insar.is_some()
+                && match (&parsed_ref_res, &parsed_time_res) {
+                    (Ok(m), Ok(s)) => m >= s,
+                    _ => true,
+                };
 
             let block_reason: Option<&str> = if self.active_db_path.is_none() {
                 Some("Attach an existing state file (.lsma) above to proceed.")
-            } else if self.input_raster.is_none() && self.input_lidar.is_none() {
-                Some("Select a GeoTIFF raster or LiDAR point cloud to assimilate.")
+            } else if !has_any_source {
+                Some("Select a GeoTIFF raster, LiDAR point cloud, or InSAR displacement raster to assimilate.")
             } else if self.branch_update_output && self.update_output_db_path.is_none() {
                 Some("Assign an output destination path for the branched state file.")
             } else if is_distinct_existing_target && !self.confirm_update_overwrite {
                 Some("Confirm overwriting the existing target file above to proceed.")
             } else if parsed_time_res.is_err() {
                 Some("Fix the invalid survey date format above to proceed.")
+            } else if self.input_insar.is_some() && parsed_ref_res.is_err() {
+                Some("Fix the invalid InSAR Reference acquisition date format above to proceed.")
+            } else if insar_time_invalid {
+                Some("InSAR Reference acquisition timestamp must precede Secondary survey time.")
             } else {
                 None
             };
@@ -916,9 +961,24 @@ impl SurfluxGuiApp {
                     self.active_db_path = Some(new_branch_path.clone());
                 }
 
+                let is_insar = self.input_insar.is_some();
+                let source_group = if let Some(ref p) = self.input_raster {
+                    UpdateSourceGroup::from_raster(p.clone())
+                } else if let Some(ref p) = self.input_lidar {
+                    UpdateSourceGroup::from_lidar(p.clone())
+                } else {
+                    UpdateSourceGroup::from_insar(self.input_insar.clone().unwrap())
+                };
+
                 let derived_args = UpdateArgs {
-                    input_raster: self.input_raster.clone(),
-                    input_lidar: self.input_lidar.clone(),
+                    source: source_group,
+                    insar_coherence: is_insar.then(|| self.insar_coherence.clone()).flatten(),
+                    insar_coherence_floor: self.insar_coherence_floor,
+                    insar_datum_offset: self.insar_datum_offset,
+                    insar_heading_deg: is_insar.then_some(self.insar_heading_deg),
+                    insar_incidence_deg: is_insar.then_some(self.insar_incidence_deg),
+                    insar_ref_time: is_insar.then(|| parsed_ref_res.unwrap()),
+                    insar_unmodeled_horiz_err: self.insar_unmodeled_horiz_err,
                     survey_time: parsed_utc_time,
                     search_radius: self.search_radius,
                     context_radius: self.context_radius,
@@ -932,6 +992,8 @@ impl SurfluxGuiApp {
                     adaptive: self.adaptive,
                     adaptive_c0: self.adaptive_c0,
                     adaptive_c1: self.adaptive_enable_reset.then_some(self.adaptive_c1),
+                    wls_anchored: self.wls_anchor,
+                    fim_reset: self.fim_reset,
                     sensor_err_x: self.sensor_err_x,
                     sensor_err_y: self.sensor_err_y,
                     sensor_err_z: self.sensor_err_z,
@@ -959,6 +1021,8 @@ impl SurfluxGuiApp {
                             adaptive: derived_args.adaptive,
                             c0: derived_args.adaptive_c0 as f64,
                             c1: derived_args.adaptive_c1.map(|v| v as f64),
+                            wls_anchored: derived_args.wls_anchored,
+                            fim_reset: derived_args.fim_reset,
                             init_p_diag: existing_db.header.init_p_diag as f64,
                         };
                         let non_linear_policy = NonLinearPolicy {
@@ -1558,16 +1622,282 @@ impl SurfluxGuiApp {
             });
     }
 
-    fn draw_instrument_noise_block(ui: &mut egui::Ui, err_x: &mut f64, err_y: &mut f64, err_z: &mut f64, corr_len: &mut f64, show_correlation: bool, theme: AppTheme) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_update_source_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        _db_allows_insar: bool,
+        db_has_advection: bool,
+        theme: AppTheme,
+    ) {
+        // 1. Survey Collection (Secondary) DateTime
+        ui.horizontal(|ui| {
+            let dt_label = if self.input_insar.is_some() {
+                "Secondary (Survey) DateTime:"
+            } else {
+                "Survey Collection DateTime:"
+            };
+            ui.label(egui::RichText::new(dt_label).strong().color(theme.text_normal()));
+            let is_valid = Self::parse_normalized_utc_time(&self.survey_date_raw, self.timezone_mode).is_ok();
+
+            if !is_valid {
+                ui.style_mut().visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5, theme.alert());
+                ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.alert());
+            }
+
+            let text_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.survey_date_raw)
+                    .hint_text("YYYY-MM-DD or YYYY-MM-DD HH:MM:SS")
+                    .desired_width(180.0),
+            );
+            if !is_valid {
+                text_edit.on_hover_text("Format Error: Use YYYY-MM-DD or YYYY-MM-DD HH:MM:SS");
+            }
+
+            egui::ComboBox::from_id_salt("update_tz_picker")
+                .selected_text(match self.timezone_mode {
+                    TimeZoneMode::LocalSystem => "Device Time",
+                    TimeZoneMode::Utc => "UTC Time",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.timezone_mode, TimeZoneMode::LocalSystem, "Device Time");
+                    ui.selectable_value(&mut self.timezone_mode, TimeZoneMode::Utc, "UTC Time");
+                });
+        });
+
+        if self.timezone_mode == TimeZoneMode::Utc {
+            ui.add_space(4.0);
+            ui.colored_label(theme.trim_focus(), "Note: Time is evaluated exactly as typed. Ensure the timezone is in UTC.");
+        }
+        ui.add_space(6.0);
+
+        // 2. Mutually Exclusive 3-Way Source Picker (Raster DEM | LiDAR Cloud | InSAR)
+        let col_w = ((ui.available_width() - 20.0) / 3.0).max(80.0);
+        egui::Grid::new("update_source_import_grid")
+            .num_columns(2)//.num_columns(3)
+            .spacing(egui::vec2(10.0, 6.0))
+            .show(ui, |ui| {
+                // Column 1: Raster DEM
+                ui.vertical(|ui| {
+                    if ui.add_sized([col_w, 26.0], egui::Button::new("Select GeoTIFF...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]).pick_file() {
+                            if let Ok(r_meta) = state_array::observations::raster_window::SharedRasterData::open_geotiff(&path) {
+                                let (_, (max_dx_m, max_dy_m)) = r_meta.metric_resolution_bounds();
+                                self.active_raster_pixel_size = Some(max_dx_m.max(max_dy_m));
+                            }
+                            self.input_raster = Some(path);
+                            self.input_lidar = None;
+                            self.input_insar = None;
+                            self.insar_coherence = None;
+                            if (self.sensor_err_z - 0.005).abs() < 1e-6 {
+                                self.sensor_err_z = 0.10;
+                            }
+                        }
+                    }
+                    if let Some(ref p) = self.input_raster {
+                        ui.label(format!("Attached: {}", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                });
+
+                // Column 2: LiDAR Point Cloud
+                ui.vertical(|ui| {
+                    if ui.add_sized([col_w, 26.0], egui::Button::new("Select Point Cloud...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("LiDAR Clouds", &["las", "laz"]).pick_file() {
+                            self.input_lidar = Some(path);
+                            self.input_raster = None;
+                            self.input_insar = None;
+                            self.insar_coherence = None;
+                            self.active_raster_pixel_size = self.active_db_metadata.map(|m| m.pixel_size_max);
+                            if (self.sensor_err_z - 0.005).abs() < 1e-6 {
+                                self.sensor_err_z = 0.10;
+                            }
+                        }
+                    }
+                    if let Some(ref p) = self.input_lidar {
+                        ui.label(format!("Attached: {}", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                });
+
+                // Column 3: InSAR Displacement Raster
+                // ui.vertical(|ui| {
+                //     let insar_disabled_hint = if self.active_db_metadata.is_none() {
+                //         "Attach an existing .lsma state database above first."
+                //     } else {
+                //         "InSAR requires kinematic_order >= 1 in the loaded .lsma schema."
+                //     };
+
+                //     ui.add_enabled_ui(db_allows_insar, |ui| {
+                //         let btn = ui
+                //             .add_sized([col_w, 26.0], egui::Button::new("Select InSAR..."))
+                //             .on_hover_text("Assimilate a Line-of-Sight (LOS) or Vertical Ortho displacement GeoTIFF (in meters).")
+                //             .on_disabled_hover_text(insar_disabled_hint);
+
+                //         if btn.clicked() {
+                //             if let Some(path) = rfd::FileDialog::new().add_filter("InSAR GeoTIFF", &["tif", "tiff"]).pick_file() {
+                //                 if let Ok(r_meta) = state_array::observations::raster_window::SharedRasterData::open_geotiff(&path) {
+                //                     let (_, (max_dx_m, max_dy_m)) = r_meta.metric_resolution_bounds();
+                //                     self.active_raster_pixel_size = Some(max_dx_m.max(max_dy_m));
+                //                 }
+                //                 self.input_insar = Some(path);
+                //                 self.input_raster = None;
+                //                 self.input_lidar = None;
+                //                 if (self.sensor_err_z - 0.10).abs() < 1e-6 {
+                //                     self.sensor_err_z = 0.005;
+                //                 }
+                //             }
+                //         }
+                //     });
+                //     if let Some(ref p) = self.input_insar {
+                //         ui.label(format!("Attached: {}", p.file_name().unwrap_or_default().to_string_lossy()));
+                //     }
+                // });
+                ui.end_row();
+            });
+
+        // 3. Progressive Disclosure: InSAR Acquisition & Viewing Geometry Sub-Panel
+        if self.input_insar.is_some() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            ui.vertical_centered(|ui| {
+                ui.colored_label(
+                    theme.trim_focus(),
+                    egui::RichText::new("InSAR Acquisition & Viewing Geometry").strong(),
+                );
+            });
+            ui.add_space(4.0);
+
+            // Reference Acquisition Timestamp
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Reference DateTime:").strong().color(theme.text_normal()));
+                let ref_res = Self::parse_normalized_utc_time(&self.insar_ref_date_raw, self.timezone_mode);
+                if ref_res.is_err() {
+                    ui.style_mut().visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5, theme.alert());
+                    ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.alert());
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.insar_ref_date_raw)
+                        .hint_text("YYYY-MM-DD or YYYY-MM-DD HH:MM:SS")
+                        .desired_width(180.0),
+                );
+            });
+
+            if let (Ok(m_utc), Ok(s_utc)) = (
+                Self::parse_normalized_utc_time(&self.insar_ref_date_raw, self.timezone_mode),
+                Self::parse_normalized_utc_time(&self.survey_date_raw, self.timezone_mode),
+            ) {
+                if m_utc >= s_utc {
+                    ui.colored_label(theme.alert(), "Reference acquisition timestamp must precede Secondary survey time.");
+                }
+            }
+
+            ui.add_space(6.0);
+
+            // Geometry Quick-Select Presets
+            ui.horizontal(|ui| {
+                ui.label("Geometry Preset:");
+                if ui.small_button("Vertical Ortho (0°/0°)")
+                    .on_hover_text("Pre-decomposed Level-3 Vertical movement raster.")
+                    .clicked()
+                {
+                    self.insar_heading_deg = 0.0;
+                    self.insar_incidence_deg = 0.0;
+                }
+                if ui.small_button("Ascending (~350°/35°)")
+                    .on_hover_text("Typical right-looking ascending orbital pass (South-to-North).")
+                    .clicked()
+                {
+                    self.insar_heading_deg = 350.0;
+                    self.insar_incidence_deg = 35.0;
+                }
+                if ui.small_button("Descending (~190°/35°)")
+                    .on_hover_text("Typical right-looking descending orbital pass (North-to-South).")
+                    .clicked()
+                {
+                    self.insar_heading_deg = 190.0;
+                    self.insar_incidence_deg = 35.0;
+                }
+            });
+            ui.add_space(4.0);
+
+            egui::Grid::new("insar_geometry_params_grid")
+                .num_columns(3)
+                .spacing(egui::vec2(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label("Heading Azimuth:");
+                    ui.add(egui::DragValue::new(&mut self.insar_heading_deg).speed(0.5).range(-360.0..=360.0));
+                    ui.label("degrees");
+                    ui.end_row();
+                    
+                    ui.label("Incidence Angle:");
+                    ui.add(egui::DragValue::new(&mut self.insar_incidence_deg).speed(0.5).range(0.0..=85.0));
+                    ui.label("degrees");
+                    ui.end_row();
+        
+                    ui.label("Datum Offset:");
+                    ui.add(egui::DragValue::new(&mut self.insar_datum_offset).speed(0.001).range(-100.0..=100.0));
+                    ui.label("meters");
+                    ui.end_row();
+        
+                    ui.label("Unmodeled Horiz. (o):");
+                    ui.add_enabled_ui(!db_has_advection, |ui| {
+                        ui.add(egui::DragValue::new(&mut self.insar_unmodeled_horiz_err).speed(0.001).range(0.0..=10.0))
+                            .on_disabled_hover_text("Disabled: Horizontal advection (v_x, v_y) is explicitly estimated in the loaded .lsma schema.");
+                    });
+                    ui.label("m / unit");
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+        
+                // Optional Coherence GeoTIFF & Threshold
+                ui.horizontal(|ui| {
+                    if ui.button("Optional Coherence GeoTIFF...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Coherence GeoTIFF", &["tif", "tiff"]).pick_file() {
+                            self.insar_coherence = Some(path);
+                        }
+                    }
+                    if let Some(ref coh_p) = self.insar_coherence {
+                        ui.label(format!("{}", coh_p.file_name().unwrap_or_default().to_string_lossy()));
+                        if ui.small_button("✕").on_hover_text("Clear optional coherence raster").clicked() {
+                            self.insar_coherence = None;
+                        }
+                    } else {
+                        ui.colored_label(theme.text_normal().linear_multiply(0.6), "None attached");
+                    }
+                });
+                
+                if self.insar_coherence.is_some() {
+                    ui.horizontal(|ui| {
+                    ui.label("Coherence Floor (y_min):");
+                    ui.add(egui::Slider::new(&mut self.insar_coherence_floor, 0.0..=1.0).show_value(true));
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_instrument_noise_block(
+        ui: &mut egui::Ui,
+        err_x: &mut f64,
+        err_y: &mut f64,
+        err_z: &mut f64,
+        corr_len: &mut f64,
+        show_correlation: bool,
+        is_insar: bool,
+        theme: AppTheme,
+    ) {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
         
         ui.vertical_centered(|ui| {
-            ui.colored_label(
-                theme.trim_focus(), 
-                egui::RichText::new("Instrument Spatial Error (σ):").strong()
-            );
+            let title = if is_insar {
+                "InSAR LOS Noise & Atmospheric Correlation (o):"
+            } else {
+                "Instrument Spatial Error (o):"
+            };
+            ui.colored_label(theme.trim_focus(), egui::RichText::new(title).strong());
         });
         ui.add_space(4.0);
 
@@ -1575,17 +1905,30 @@ impl SurfluxGuiApp {
             .num_columns(3)
             .spacing(egui::vec2(10.0, 6.0))
             .show(ui, |ui| {
-                ui.label("X Error:"); ui.add(egui::DragValue::new(err_x).speed(0.01).range(0.001..=5.0)); ui.label("meters"); ui.end_row();
-                ui.label("Y Error:"); ui.add(egui::DragValue::new(err_y).speed(0.01).range(0.001..=5.0)); ui.label("meters"); ui.end_row();
-                ui.label("Z Error:"); ui.add(egui::DragValue::new(err_z).speed(0.01).range(0.001..=5.0)); ui.label("meters"); ui.end_row();
-
-                ui.label("Correlation Length:");
-                ui.add_enabled_ui(show_correlation, |ui| {
-                    ui.add(egui::Slider::new(corr_len, 0.0..=100.0).show_value(true));
-                });
+        
+            if !is_insar {
+                ui.label("X Error:");
+                ui.add(egui::DragValue::new(err_x).speed(0.01).range(0.001..=5.0));
                 ui.label("meters");
                 ui.end_row();
+                ui.label("Y Error:");
+                ui.add(egui::DragValue::new(err_y).speed(0.01).range(0.001..=5.0));
+                ui.label("meters");
+                ui.end_row();
+            }
+            ui.label(if is_insar { "LOS Base Error:" } else { "Z Error:" });
+            ui.add(egui::DragValue::new(err_z).speed(0.001).range(0.0001..=5.0));
+            ui.label("meters");
+            ui.end_row();
+            
+            ui.label("Correlation Length:");
+            let max_corr = if is_insar { 10_000.0 } else { 100.0 };
+            ui.add_enabled_ui(show_correlation, |ui| {
+                ui.add(egui::Slider::new(corr_len, 0.0..=max_corr).show_value(true));
             });
+            ui.label("meters");
+            ui.end_row();
+        });
     }
     
     fn draw_mathematical_blueprint_block(
@@ -1763,6 +2106,8 @@ impl SurfluxGuiApp {
         yang_c0: &mut f32,
         yang_enable_reset: &mut bool,
         yang_c1: &mut f32,
+        wls_anchor: &mut bool,
+        fim_reset: &mut bool,
         font_preset: TextPrintScale,
         theme: AppTheme,
     ) {
@@ -1777,6 +2122,12 @@ impl SurfluxGuiApp {
             ui.add_space(4.0);
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.checkbox(wls_anchor, "WLS Anchored Reset (else Standard α)");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(fim_reset, "FIM Reset (else Cov. Progagation Reset)");
+                });
                 ui.horizontal(|ui| {
                     ui.checkbox(robust, "Enable M-Estimation (Huber Weighting)");
                 });
