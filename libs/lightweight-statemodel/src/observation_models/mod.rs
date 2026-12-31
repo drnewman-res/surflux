@@ -1,11 +1,13 @@
 pub mod raster;
 pub mod lidar;
+pub mod insar;
 
 pub use raster::ElevationSensorModel;
 pub use lidar::LidarSensorModel;
+pub use insar::InsarSensorModel;
 
 use crate::system_models::SystemModel;
-use crate::lightweight_filter::EstimationPolicy;
+use crate::policies::EstimationPolicy;
 
 use nalgebra::{DMatrix, DVector};
 

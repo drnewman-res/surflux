@@ -1,8 +1,10 @@
 use nalgebra::{DMatrix, DVector};
 use thiserror::Error;
 use crate::state_models::LightweightStateModel;
+use crate::workspace::FilterWorkspace;
 use crate::system_models::{SystemModelError, SystemModel, NonLinearPhysicsModel, SurfaceModelSchema};
 use crate::observation_models::{ObservationModel, DualApertureWindow, RobustEstimationEngine, ApertureMode};
+use crate::policies::{EstimationPolicy, NonLinearPolicy};
 use crate::telemetry::TelemetryRecord;
 use crate::linear_algebra::{InPlaceLUP, InPlaceDeterminant, InPlaceGemm};
 
@@ -16,167 +18,6 @@ pub enum FilterError {
     SingularMatrix,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EstimationPolicy {
-    pub robust: bool,
-    pub k0: f64,
-    pub adaptive: bool,
-    pub c0: f64,
-    pub c1: Option<f64>,
-    pub init_p_diag: f64,
-}
-
-impl Default for EstimationPolicy {
-    fn default() -> Self {
-        Self {
-            robust: false,
-            k0: 2.0,
-            adaptive: false,
-            c0: 1.0,
-            c1: None, // Some(3.0) is a good default if reset is desired. 
-            init_p_diag: 10.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NonLinearPolicy {
-    /// Maximum allowed internal Gauss-Newton alignment loops per cell epoch.
-    pub max_iterations: usize,
-    /// Convergence threshold for the state adjustment vector norm.
-    pub epsilon: f64,
-    /// Levenberg-Marquardt regularization term.
-    pub lm_lambda: f64,
-}
-
-impl Default for NonLinearPolicy {
-    fn default() -> Self {
-        Self {
-            max_iterations: 7,
-            epsilon: 1e-4,
-            lm_lambda: 1e-5,
-        }
-    }
-}
-
-/// # Reusable Cache-Aligned Thread Workspace
-/// Enforces physical layout synchronization matching sequential CPU execution passes.
-#[repr(C)]
-pub struct FilterWorkspace {
-    // Ordering is clustered loosely by access frequency to minimize cache misses.
-
-    // Iterative high frequency cluster (during iekf branch)
-    /// Raw observation measurements or residuals vector.
-    pub scratch_y: nalgebra::DVector<f64>,
-    /// Measurement matrix (Jacobian) mapping state-space to observation-space.
-    pub scratch_h: nalgebra::DMatrix<f64>,
-    /// Measurement noise covariance matrix.
-    pub scratch_r: nalgebra::DMatrix<f64>,
-    /// Compacted active-core measurement noise covariance matrix (M_s x M_s).
-    pub active_r_scratch: nalgebra::DMatrix<f64>,
-
-    // Core solvers cluster
-    /// Preserve prior innovation for telemetry.
-    pub prior_innovation: nalgebra::DVector<f64>,
-    /// Transient measurement-space weighting register.
-    pub transient_obs_scratch: nalgebra::DVector<f64>,
-    /// Independent solver register reserved for variable observation sizes (Sized M x M).
-    pub lu_obs_scratch: nalgebra::DMatrix<f64>,
-    /// Independent solver register reserved for state dimensions (Sized D x D).
-    pub lu_state_scratch: nalgebra::DMatrix<f64>,
-    /// Universal row swap mapping index array.
-    pub lu_pivots: Vec<usize>,
-    /// Vector right-hand side of linear normal equations.
-    pub vector_b: nalgebra::DVector<f64>,
-    /// Step differential variation vector (e.g., Gauss-Newton increment).
-    pub delta_x: nalgebra::DVector<f64>,
-
-    // Dependent track cluster (non-Woodbury update)
-    /// Innovation Covariance Matrix (S = H*P*H^T + R).
-    pub innovation_covariance_s: nalgebra::DMatrix<f64>,
-    /// Cached product of the measurement matrix and prior covariance (H * P).
-    pub h_times_p_prior: nalgebra::DMatrix<f64>,
-    /// Cached product of the prior covariance and transposed measurement matrix (P * H^T).
-    pub p_times_ht_prior: nalgebra::DMatrix<f64>,
-    /// Computed Kalman Gain Matrix (K).
-    pub scratch_k: nalgebra::DMatrix<f64>,
-    /// Transient intermediate product of Kalman Gain and measurement matrix (K * H).
-    pub k_times_h_scratch: nalgebra::DMatrix<f64>,
-    /// Complete a posteriori updated covariance matrix destination before symmetry locking.
-    pub p_updated: nalgebra::DMatrix<f64>,
-
-    // Independent path (Woodbury update)
-    /// Inverse of the prior covariance matrix (P_prior^-1) computed in state-space.
-    pub w_inv_p: nalgebra::DMatrix<f64>,
-    /// Transposed measurement matrix scaled by inverse sensor noise (H^T * R^-1).
-    pub w_ht_r_inv: nalgebra::DMatrix<f64>,
-    /// Middle state-space inversion core matrix (P_prior^-1 + H^T * R^-1 * H).
-    pub w_mid_inv: nalgebra::DMatrix<f64>,
-    /// General purpose square state-dimension scratch pad.
-    pub state_dim_scratch: nalgebra::DMatrix<f64>,
-
-    // Adaptive, telemetry, and transition low frequency cluster
-    /// Clean, unmutated copy of P_prior preserved explicitly for telemetry verification.
-    pub p_prior_cache: nalgebra::DMatrix<f64>,
-    /// Primary Normal equations matrix (X^T * X) for OLS regressions.
-    pub matrix_a: nalgebra::DMatrix<f64>,
-    /// Dedicated normal matrix block to prevent OLS from corrupting nested matrix_a calls.
-    pub nested_normal_matrix: nalgebra::DMatrix<f64>,
-    /// Predicted or adjusted state vector update cache.
-    pub scratch_x: nalgebra::DVector<f64>,
-    /// Discrete system state transition matrix (F).
-    pub transition_matrix: nalgebra::DMatrix<f64>,
-
-    // Frame shift very low frequency cluster
-    /// Holds the unwound, Eulerian-frame equivalent state coefficients.
-    pub alpha_x_eulerian: nalgebra::DVector<f64>,
-    /// Holds the unwound, Eulerian-frame equivalent covariance matrix.
-    pub alpha_p_eulerian: nalgebra::DMatrix<f64>,
-    /// Padded observation container to hold predicted tracking heights.
-    pub alpha_obs_heights: nalgebra::DVector<f64>,
-    /// Copy of delta_x_view to prevent reference collisions during solve passes.
-    pub alpha_delta_view: nalgebra::DVector<f64>,
-}
-
-impl FilterWorkspace {
-    /// Allocates all reusable state-space and observation-space scratch matrices upfront.
-    pub fn new(state_dim: usize, observation_dim: usize) -> Self {
-        let max_pivot_len = state_dim.max(observation_dim);
-        Self {
-            scratch_x: DVector::zeros(state_dim),
-            prior_innovation: DVector::zeros(observation_dim),
-            state_dim_scratch: DMatrix::zeros(state_dim, state_dim),
-            scratch_h: DMatrix::zeros(observation_dim, state_dim),
-            scratch_r: DMatrix::zeros(observation_dim, observation_dim),
-            active_r_scratch: DMatrix::zeros(observation_dim, observation_dim),
-            innovation_covariance_s: DMatrix::zeros(observation_dim, observation_dim),
-            scratch_k: DMatrix::zeros(state_dim, observation_dim),
-            scratch_y: DVector::zeros(observation_dim),
-            h_times_p_prior: DMatrix::zeros(observation_dim, state_dim),
-            p_times_ht_prior: DMatrix::zeros(state_dim, observation_dim),
-            k_times_h_scratch: DMatrix::zeros(state_dim, state_dim),
-            p_updated: DMatrix::zeros(state_dim, state_dim),
-            p_prior_cache: DMatrix::zeros(state_dim, state_dim),
-            matrix_a: DMatrix::zeros(state_dim, state_dim),
-            nested_normal_matrix: DMatrix::zeros(state_dim, state_dim),
-            vector_b: DVector::zeros(state_dim),
-            delta_x: DVector::zeros(state_dim),
-            transient_obs_scratch: DVector::zeros(observation_dim),
-            transition_matrix: DMatrix::zeros(state_dim, state_dim),
-            w_inv_p: DMatrix::zeros(state_dim, state_dim),
-            w_ht_r_inv: DMatrix::zeros(state_dim, observation_dim),
-            w_mid_inv: DMatrix::zeros(state_dim, state_dim),
-            alpha_x_eulerian: DVector::zeros(state_dim),
-            alpha_obs_heights: DVector::zeros(observation_dim),
-            alpha_delta_view: DVector::zeros(state_dim),
-            alpha_p_eulerian: DMatrix::zeros(state_dim, state_dim),
-
-            lu_state_scratch: DMatrix::zeros(state_dim, state_dim),
-            lu_obs_scratch: DMatrix::zeros(observation_dim, observation_dim),
-            lu_pivots: vec![0; max_pivot_len],
-        }
-    }
-}
 
 /// Zero-allocation stack context holding sensor variance scalars
 /// and prior velocity precision terms for `update_with_translation` Stage 1 parcel registration.
@@ -263,28 +104,25 @@ impl LightweightKalmanFilter {
         ws: &mut FilterWorkspace,
         numerical_floor: f64,
         n_obs: usize,
-        lm_lambda: f64
+        lm_lambda: f64,
     ) -> Result<(), FilterError> {
         let state_dim = model.x.len();
-        
+
         // Invert prior covariance matrix -> w_inv_p = P^-1
-        // Set RHS to identity I_D and copy P into LU scratchpad
-        ws.w_inv_p.fill_with_identity();
-        ws.lu_state_scratch.view_mut((0, 0), (state_dim, state_dim)).copy_from(&model.p);
-        
-        // Factorize P = L * U and solve P * (P^-1) = I_D in-place
-        InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, state_dim)?;
-        InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &mut ws.lu_pivots, state_dim, &mut ws.w_inv_p);
+        ws.update.w_inv_p.fill_with_identity();
+        ws.solver.lu_state.view_mut((0, 0), (state_dim, state_dim)).copy_from(&model.p);
+
+        InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim)?;
+        InPlaceLUP::solve_matrix(&ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim, &mut ws.update.w_inv_p);
 
         let max_stable_weight = 1.0 / f64::EPSILON;
 
         // Compute weighted transpose Jacobian -> w_ht_r_inv = H^T * R^-1 (D x M)
-        // Since R is diagonal, column i of (H^T * R^-1) is simply row i of H scaled by (1 / R_ii)
-        let mut w_ht_r_inv_active = ws.w_ht_r_inv.view_mut((0, 0), (state_dim, n_obs));
+        let mut w_ht_r_inv_active = ws.update.w_ht_r_inv.view_mut((0, 0), (state_dim, n_obs));
         w_ht_r_inv_active.fill(0.0);
 
-        let h_active_view = ws.scratch_h.view((0, 0), (n_obs, state_dim));
-        let r_active_view = ws.scratch_r.view((0, 0), (n_obs, n_obs));
+        let h_active_view = ws.obs.h.view((0, 0), (n_obs, state_dim));
+        let r_active_view = ws.obs.r.view((0, 0), (n_obs, n_obs));
 
         for i in 0..n_obs {
             let r_ii = r_active_view[(i, i)];
@@ -294,43 +132,41 @@ impl LightweightKalmanFilter {
                 1.0 / r_ii
             };
 
-            // Direct scalar loop avoids nalgebra's non-contiguous stride Vec allocation in .axpy() ---
             for r in 0..state_dim {
                 w_ht_r_inv_active[(r, i)] = w_i * h_active_view[(i, r)];
             }
         }
 
         // Form state-space precision matrix -> M = P^-1 + H^T * R^-1 * H (D x D)
-        ws.w_mid_inv.copy_from(&ws.w_inv_p);
-        InPlaceGemm::gemm(&mut ws.w_mid_inv, 1.0, &w_ht_r_inv_active, &h_active_view, 1.0);
+        ws.update.w_mid_inv.copy_from(&ws.update.w_inv_p);
+        InPlaceGemm::gemm(&mut ws.update.w_mid_inv, 1.0, &w_ht_r_inv_active, &h_active_view, 1.0);
 
-        // Optional Levenberg-Marquardt damping for non-linear IEKF steps: M <- M + lambda * I_D
         if lm_lambda > 0.0 {
-            let mean_diag = (ws.w_mid_inv.trace() / (state_dim.max(1) as f64)).max(1.0);
+            let mean_diag = (ws.update.w_mid_inv.trace() / (state_dim.max(1) as f64)).max(1.0);
             let effective_lambda = lm_lambda.max(mean_diag * 1e-11);
             for i in 0..state_dim {
-                ws.w_mid_inv[(i, i)] += effective_lambda;
+                ws.update.w_mid_inv[(i, i)] += effective_lambda;
             }
         }
 
         // Invert midpoint precision matrix to recover posterior covariance -> P_post = M^-1
-        ws.state_dim_scratch.fill_with_identity();
-        ws.lu_state_scratch.view_mut((0, 0), (state_dim, state_dim)).copy_from(&ws.w_mid_inv);
-        
-        InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, state_dim)?;
-        InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &mut ws.lu_pivots, state_dim, &mut ws.state_dim_scratch);
-        
+        ws.solver.state_dim_scratch.fill_with_identity();
+        ws.solver.lu_state.view_mut((0, 0), (state_dim, state_dim)).copy_from(&ws.update.w_mid_inv);
+
+        InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim)?;
+        InPlaceLUP::solve_matrix(&ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim, &mut ws.solver.state_dim_scratch);
+
         // Compute Woodbury Kalman Gain -> K = P_post * (H^T * R^-1) (D x M)
-        let mut scratch_k_active = ws.scratch_k.view_mut((0, 0), (state_dim, n_obs));
-        InPlaceGemm::gemm(&mut scratch_k_active, 1.0, &ws.state_dim_scratch, &w_ht_r_inv_active, 0.0);
+        let mut scratch_k_active = ws.update.k.view_mut((0, 0), (state_dim, n_obs));
+        InPlaceGemm::gemm(&mut scratch_k_active, 1.0, &ws.solver.state_dim_scratch, &w_ht_r_inv_active, 0.0);
 
         // Compute state correction -> dx = K * y (D x 1)
-        let scratch_y_active = ws.scratch_y.rows(0, n_obs);
-        ws.scratch_x.gemv(1.0, &scratch_k_active, &scratch_y_active, 0.0);
-        
-        // Apply state increment and commit posterior covariance: x <- x + dx, P <- P_post
-        model.x += &ws.scratch_x;
-        model.p.copy_from(&ws.state_dim_scratch); 
+        let scratch_y_active = ws.obs.y.rows(0, n_obs);
+        ws.solver.scratch_x.gemv(1.0, &scratch_k_active, &scratch_y_active, 0.0);
+
+        // Apply state increment and commit posterior covariance
+        model.x += &ws.solver.scratch_x;
+        model.p.copy_from(&ws.solver.state_dim_scratch);
         model.enforce_covariance_symmetry();
 
         Ok(())
@@ -344,10 +180,10 @@ impl LightweightKalmanFilter {
         total_elements: usize,
     ) -> Result<(), FilterError> {
         let state_dim = model.x.len();
-        let h_active = ws.scratch_h.view((0, 0), (total_elements, state_dim));
-        let r_active = ws.scratch_r.view((0, 0), (total_elements, total_elements));
-        let mut hp_active = ws.h_times_p_prior.view_mut((0, 0), (total_elements, state_dim));
-        let mut s_active = ws.innovation_covariance_s.view_mut((0, 0), (total_elements, total_elements));
+        let h_active = ws.obs.h.view((0, 0), (total_elements, state_dim));
+        let r_active = ws.obs.r.view((0, 0), (total_elements, total_elements));
+        let mut hp_active = ws.update.hp.view_mut((0, 0), (total_elements, state_dim));
+        let mut s_active = ws.update.s.view_mut((0, 0), (total_elements, total_elements));
 
         // Compute projected prior covariance -> H * P (M x D)
         InPlaceGemm::gemm(&mut hp_active, 1.0, &h_active, &model.p, 0.0);
@@ -357,29 +193,29 @@ impl LightweightKalmanFilter {
         InPlaceGemm::gemm_bt_sym(&mut s_active, 1.0, &hp_active, &h_active, 1.0);
 
         // Factorize S = L * U in-place for gain system solve
-        ws.lu_obs_scratch
+        ws.solver.lu_obs
             .view_mut((0, 0), (total_elements, total_elements))
             .copy_from(&s_active);
-        InPlaceLUP::factorize(&mut ws.lu_obs_scratch, &mut ws.lu_pivots, total_elements)?;
+        InPlaceLUP::factorize(&mut ws.solver.lu_obs, &mut ws.solver.lu_pivots, total_elements)?;
 
-        // Solve S * K^T = (H * P_prior) in-place and transpose into `ws.scratch_k` (D x M)
-        InPlaceLUP::solve_matrix(&ws.lu_obs_scratch, &mut ws.lu_pivots, total_elements, &mut hp_active);
-        let mut k_active = ws.scratch_k.view_mut((0, 0), (state_dim, total_elements));
+        // Solve S * K^T = (H * P_prior) in-place and transpose into `ws.update.k` (D x M)
+        InPlaceLUP::solve_matrix(&ws.solver.lu_obs, &mut ws.solver.lu_pivots, total_elements, &mut hp_active);
+        let mut k_active = ws.update.k.view_mut((0, 0), (state_dim, total_elements));
         hp_active.transpose_to(&mut k_active);
 
         // Update posterior state mean -> x_post = x_prior + K * y
-        model.x.gemv(1.0, &k_active, &ws.scratch_y.rows(0, total_elements), 1.0);
+        model.x.gemv(1.0, &k_active, &ws.obs.y.rows(0, total_elements), 1.0);
 
         // Form Joseph factor A = I_D - K * H
-        ws.k_times_h_scratch.fill_with_identity();
-        InPlaceGemm::gemm(&mut ws.k_times_h_scratch, -1.0, &k_active, &h_active, 1.0);
+        ws.update.kh.fill_with_identity();
+        InPlaceGemm::gemm(&mut ws.update.kh, -1.0, &k_active, &h_active, 1.0);
 
         // Compute quadratic prior term -> (A * P) * A^T
-        InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.k_times_h_scratch, &model.p, 0.0);
-        InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &ws.state_dim_scratch, &ws.k_times_h_scratch, 0.0);
+        InPlaceGemm::gemm(&mut ws.solver.state_dim_scratch, 1.0, &ws.update.kh, &model.p, 0.0);
+        InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &ws.solver.state_dim_scratch, &ws.update.kh, 0.0);
 
         // Add quadratic sensor noise term -> P_post += (K * R) * K^T
-        let mut k_r_active = ws.p_times_ht_prior.view_mut((0, 0), (state_dim, total_elements));
+        let mut k_r_active = ws.update.p_ht.view_mut((0, 0), (state_dim, total_elements));
         InPlaceGemm::gemm(&mut k_r_active, 1.0, &k_active, &r_active, 0.0);
         InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &k_r_active, &k_active, 1.0);
 
@@ -397,13 +233,13 @@ impl LightweightKalmanFilter {
         obs_layer: usize,
     ) -> Result<(), FilterError>
     where
-        SM: SystemModel, 
-        OM: ObservationModel<System = SM>
+        SM: SystemModel,
+        OM: ObservationModel<System = SM>,
     {
         let n_spatial = system.observable_spatial_dimension();
         let obs_offset = obs_layer * n_spatial;
 
-        if obs_offset + n_spatial > ws.scratch_h.ncols() {
+        if obs_offset + n_spatial > ws.obs.h.ncols() {
             return Err(FilterError::DimensionMismatch);
         }
 
@@ -414,27 +250,26 @@ impl LightweightKalmanFilter {
         let active_dim = aperture.element_count(obs_window);
         let full_dim = obs_window.measurements.len();
 
-        ws.matrix_a.view_mut((0, 0), (n_spatial, n_spatial)).fill(0.0);
-        ws.vector_b.rows_mut(0, n_spatial).fill(0.0);
+        ws.solver.matrix_a.view_mut((0, 0), (n_spatial, n_spatial)).fill(0.0);
+        ws.solver.vector_b.rows_mut(0, n_spatial).fill(0.0);
 
-        let h_full_view = ws.scratch_h.view((0, 0), (full_dim, ws.scratch_h.ncols()));
-        let r_full_view = ws.scratch_r.view((0, 0), (full_dim, full_dim));
+        let h_full_view = ws.obs.h.view((0, 0), (full_dim, ws.obs.h.ncols()));
+        let r_full_view = ws.obs.r.view((0, 0), (full_dim, full_dim));
 
         if sensor.is_independent() {
-            // Slice the sensor's observed layer block (0..n_spatial or n_spatial..2*n_spatial)
             let h_spatial_columns = h_full_view.columns(obs_offset, n_spatial);
 
             for logical_i in 0..active_dim {
                 let i = aperture.map_index(logical_i, obs_window);
-                if !obs_window.valid_mask[i] || r_full_view[(i, i)] <= 1e-9 { 
+                if !obs_window.valid_mask[i] || r_full_view[(i, i)] <= 1e-9 {
                     continue;
                 }
 
                 let w_i = 1.0 / r_full_view[(i, i)];
                 let z_i = obs_window.measurements[i];
 
-                let mut normal_matrix_view = ws.matrix_a.view_mut((0, 0), (n_spatial, n_spatial));
-                let mut normal_vector_view = ws.vector_b.rows_mut(0, n_spatial);
+                let mut normal_matrix_view = ws.solver.matrix_a.view_mut((0, 0), (n_spatial, n_spatial));
+                let mut normal_vector_view = ws.solver.vector_b.rows_mut(0, n_spatial);
 
                 for col in 0..n_spatial {
                     let h_col = h_spatial_columns[(i, col)];
@@ -447,9 +282,9 @@ impl LightweightKalmanFilter {
                 }
             }
         } else {
-            let mut r_sub = ws.lu_obs_scratch.view_mut((0, 0), (active_dim, active_dim));
-            let mut h_solved_container = ws.innovation_covariance_s.view_mut((0, 0), (active_dim, n_spatial));
-            let mut measurements_container = ws.transient_obs_scratch.rows_mut(0, active_dim);
+            let mut r_sub = ws.solver.lu_obs.view_mut((0, 0), (active_dim, active_dim));
+            let mut h_solved_container = ws.update.s.view_mut((0, 0), (active_dim, n_spatial));
+            let mut measurements_container = ws.solver.transient_obs.rows_mut(0, active_dim);
 
             for r_loc in 0..active_dim {
                 let r_glob = aperture.map_index(r_loc, obs_window);
@@ -465,32 +300,33 @@ impl LightweightKalmanFilter {
 
             for r_loc in 0..active_dim {
                 for s in 0..n_spatial {
-                    ws.p_times_ht_prior[(s, r_loc)] = h_solved_container[(r_loc, s)];
+                    ws.update.p_ht[(s, r_loc)] = h_solved_container[(r_loc, s)];
                 }
             }
 
-            InPlaceLUP::factorize(&mut ws.lu_obs_scratch, &mut ws.lu_pivots, active_dim)?;
-            InPlaceLUP::solve_matrix(&ws.lu_obs_scratch, &mut ws.lu_pivots, active_dim, &mut h_solved_container);
+            InPlaceLUP::factorize(&mut ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_dim)?;
+            InPlaceLUP::solve_matrix(&ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_dim, &mut h_solved_container);
 
-            let ht_spatial_view = ws.p_times_ht_prior.view((0, 0), (n_spatial, active_dim));
-            let mut normal_matrix_view = ws.matrix_a.view_mut((0, 0), (n_spatial, n_spatial));
+            let ht_spatial_view = ws.update.p_ht.view((0, 0), (n_spatial, active_dim));
+            let mut normal_matrix_view = ws.solver.matrix_a.view_mut((0, 0), (n_spatial, n_spatial));
             InPlaceGemm::gemm(&mut normal_matrix_view, 1.0, &ht_spatial_view, &h_solved_container, 0.0);
 
-            InPlaceLUP::solve_vector(&ws.lu_obs_scratch, &mut ws.lu_pivots, active_dim, &mut measurements_container);
+            InPlaceLUP::solve_vector(&ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_dim, &mut measurements_container);
 
-            let mut normal_vector_view = ws.vector_b.rows_mut(0, n_spatial);
+            let mut normal_vector_view = ws.solver.vector_b.rows_mut(0, n_spatial);
             normal_vector_view.gemv(1.0, &ht_spatial_view, &measurements_container, 0.0);
         }
 
-        ws.lu_state_scratch.view_mut((0, 0), (n_spatial, n_spatial))
-            .copy_from(&ws.matrix_a.view((0, 0), (n_spatial, n_spatial)));
+        ws.solver.lu_state
+            .view_mut((0, 0), (n_spatial, n_spatial))
+            .copy_from(&ws.solver.matrix_a.view((0, 0), (n_spatial, n_spatial)));
 
-        InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial)?;
-        
-        let mut final_coefficients = ws.scratch_x.rows_mut(0, n_spatial);
-        final_coefficients.copy_from(&ws.vector_b.rows(0, n_spatial));
-        
-        InPlaceLUP::solve_vector(&ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial, &mut final_coefficients);
+        InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial)?;
+
+        let mut final_coefficients = ws.solver.scratch_x.rows_mut(0, n_spatial);
+        final_coefficients.copy_from(&ws.solver.vector_b.rows(0, n_spatial));
+
+        InPlaceLUP::solve_vector(&ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial, &mut final_coefficients);
 
         Ok(())
     }
@@ -508,18 +344,18 @@ impl LightweightKalmanFilter {
         init_p_diag: f32,
     ) -> Result<(), FilterError>
     where
-        SM: SystemModel, 
-        OM: ObservationModel<System = SM>
+        SM: SystemModel,
+        OM: ObservationModel<System = SM>,
     {
         let n_spatial = system.observable_spatial_dimension();
 
-        if obs_window.measurements.len() <= ws.scratch_h.nrows() {
+        if obs_window.measurements.len() <= ws.obs.h.nrows() {
             let total_elements = obs_window.measurements.len();
             sensor.measurement_matrix(
                 system,
                 &obs_window.coord_x,
                 &obs_window.coord_y,
-                &mut ws.scratch_h,
+                &mut ws.obs.h,
                 total_elements,
             );
             sensor.measurement_covariance(
@@ -528,19 +364,18 @@ impl LightweightKalmanFilter {
                 &obs_window.coord_x,
                 &obs_window.coord_y,
                 &obs_window.valid_mask,
-                &mut ws.scratch_r,
+                &mut ws.obs.r,
                 model_ws,
                 total_elements,
             );
             Self::estimate_state_via_wls(system, sensor, obs_window, aperture, ws, 0)?;
         } else {
-            // `obs_window` is outer-sized while `ws` is inner-sized: pack active elements into `core_window`
-            let count = core_window.gather_inner_core(obs_window).min(ws.scratch_h.nrows());
+            let count = core_window.gather_inner_core(obs_window).min(ws.obs.h.nrows());
             sensor.measurement_matrix(
                 system,
                 &core_window.coord_x,
                 &core_window.coord_y,
-                &mut ws.scratch_h,
+                &mut ws.obs.h,
                 count,
             );
             sensor.measurement_covariance(
@@ -549,7 +384,7 @@ impl LightweightKalmanFilter {
                 &core_window.coord_x,
                 &core_window.coord_y,
                 &core_window.valid_mask,
-                &mut ws.scratch_r,
+                &mut ws.obs.r,
                 model_ws,
                 count,
             );
@@ -558,10 +393,9 @@ impl LightweightKalmanFilter {
 
         model.x.fill(0.0);
         for i in 0..n_spatial {
-            model.x[i] = ws.scratch_x[i];
+            model.x[i] = ws.solver.scratch_x[i];
         }
 
-        // Prevent covariance locking using the master configuration scale
         model.p.fill_with_identity();
         model.p *= init_p_diag as f64;
 
@@ -577,7 +411,7 @@ impl LightweightKalmanFilter {
         system: &SM,
         ws: &mut FilterWorkspace,
         q_poly: f64,
-        q_velocity:f64,
+        q_velocity: f64,
         r_inner: f64,
         r_outer: f64,
         dt: f64,
@@ -586,10 +420,10 @@ impl LightweightKalmanFilter {
         SM: SystemModel,
     {
         let state_len = model.x.len();
-        if ws.transition_matrix.nrows() < state_len
-            || ws.transition_matrix.ncols() < state_len
-            || ws.p_updated.nrows() < state_len
-            || ws.p_updated.ncols() < state_len
+        if ws.solver.transition_matrix.nrows() < state_len
+            || ws.solver.transition_matrix.ncols() < state_len
+            || ws.update.p_updated.nrows() < state_len
+            || ws.update.p_updated.ncols() < state_len
         {
             return Err(FilterError::DimensionMismatch);
         }
@@ -597,19 +431,18 @@ impl LightweightKalmanFilter {
         system.seed_uninitialized_prior(model, r_inner, r_outer, dt);
 
         // Populate state transition operator F(dt) and process noise covariance Q(dt)
-        system.populate_transition_matrix(dt, &mut ws.transition_matrix)?;
-        system.populate_process_noise(&model.x, r_inner, dt, q_poly, q_velocity, &mut ws.p_updated)?;
+        system.populate_transition_matrix(dt, &mut ws.solver.transition_matrix)?;
+        system.populate_process_noise(&model.x, r_inner, dt, q_poly, q_velocity, &mut ws.update.p_updated)?;
 
         // Propagate state mean: x_{k|k-1} = F * x_{k-1|k-1}
-        ws.scratch_x.gemv(1.0, &ws.transition_matrix, &model.x, 0.0);
-        model.x.copy_from(&ws.scratch_x);
+        ws.solver.scratch_x.gemv(1.0, &ws.solver.transition_matrix, &model.x, 0.0);
+        model.x.copy_from(&ws.solver.scratch_x);
 
         // Propagate state covariance: P_{k|k-1} = (F * P_{k-1|k-1}) * F^T + Q
-        InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.transition_matrix, &model.p, 0.0);
-        InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &ws.state_dim_scratch, &ws.transition_matrix, 0.0);
-        model.p += &ws.p_updated;
+        InPlaceGemm::gemm(&mut ws.solver.state_dim_scratch, 1.0, &ws.solver.transition_matrix, &model.p, 0.0);
+        InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &ws.solver.state_dim_scratch, &ws.solver.transition_matrix, 0.0);
+        model.p += &ws.update.p_updated;
 
-        // model.enforce_covariance_symmetry(); // enforced by gemm_bt_sym
         Ok(())
     }
 
@@ -624,83 +457,93 @@ impl LightweightKalmanFilter {
         core_window: &mut DualApertureWindow,
         ws: &mut FilterWorkspace,
         model_ws: &mut OM::ModelWorkspace,
+        dt: f64
     ) -> Result<TelemetryRecord, FilterError>
     where
-        SM: SystemModel, 
-        OM: ObservationModel<System = SM>
+        SM: SystemModel,
+        OM: ObservationModel<System = SM>,
     {
-        // Set Inner ApertureMode for standard linear updates
         let aperture = ApertureMode::Inner;
         let total_elements = core_window.gather_inner_core(obs_window);
         let active_obs = &*core_window;
         let n_spatial = system.observable_spatial_dimension();
         const LM_LAMBDA: f64 = 0.0;
 
-        // Verify rank condition
         if !aperture.verify_rank_conditioning(active_obs, n_spatial) {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, system, sensor, policy, active_obs, aperture, ws, f64::INFINITY
+                model, system, sensor, policy, active_obs, aperture, ws, f64::INFINITY, dt
             ));
         }
 
         // Build base layout matrices
-        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.scratch_h, total_elements);
-        sensor.measurement_covariance(&active_obs.grad_x, &active_obs.grad_y, &active_obs.coord_x, &active_obs.coord_y, &active_obs.valid_mask, &mut ws.scratch_r, model_ws, total_elements);
+        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.obs.h, total_elements);
+        sensor.measurement_covariance(
+            &active_obs.grad_x,
+            &active_obs.grad_y,
+            &active_obs.coord_x,
+            &active_obs.coord_y,
+            &active_obs.valid_mask,
+            &mut ws.obs.r,
+            model_ws,
+            total_elements,
+        );
 
-        ws.p_prior_cache.copy_from(&model.p);
+        ws.caches.p_prior.copy_from(&model.p);
 
         let obs_layer = sensor.observed_layer();
         let obs_offset = obs_layer * n_spatial;
 
         // Compute a priori innovation residual: y = z - H * x_prior
         {
-            let h_active = ws.scratch_h.view((0, 0), (total_elements, ws.scratch_h.ncols()));
-            let mut prior_inn_active = ws.prior_innovation.rows_mut(0, total_elements);
+            let h_active = ws.obs.h.view((0, 0), (total_elements, ws.obs.h.ncols()));
+            let mut prior_inn_active = ws.caches.prior_innovation.rows_mut(0, total_elements);
             prior_inn_active.copy_from(&active_obs.measurements.rows(0, total_elements));
             prior_inn_active.gemv(-1.0, &h_active, &model.x, 1.0);
         }
 
         // Allow phase-based sensors to unwrap 2*PI cycle ambiguities after subtracting H * x_prior
-        sensor.post_process_innovation(&active_obs.valid_mask, &mut ws.prior_innovation, total_elements);
-        Self::zero_vector_elements_by_mask(&active_obs.valid_mask, &mut ws.prior_innovation, active_obs, aperture);
+        sensor.post_process_innovation(&active_obs.valid_mask, &mut ws.caches.prior_innovation, total_elements);
+        Self::zero_vector_elements_by_mask(&active_obs.valid_mask, &mut ws.caches.prior_innovation, active_obs, aperture);
 
-        {
-            ws.scratch_y
-                .rows_mut(0, total_elements)
-                .copy_from(&ws.prior_innovation.rows(0, total_elements));
-        }
+        ws.obs.y
+            .rows_mut(0, total_elements)
+            .copy_from(&ws.caches.prior_innovation.rows(0, total_elements));
 
-        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.scratch_h, active_obs, aperture);
+        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.obs.h, active_obs, aperture);
         if !sensor.is_independent() {
-            Self::mask_covariance_rows(&active_obs.valid_mask, &mut ws.scratch_r, total_elements);
+            Self::mask_covariance_rows(&active_obs.valid_mask, &mut ws.obs.r, total_elements);
         }
 
         let (alpha, discrepancy_index) = Self::calculate_fading_alpha(
-            model, system, sensor, policy, active_obs, aperture, ws, 0.0, 0.0
+            model, system, sensor, policy, active_obs, aperture, ws, 0.0, 0.0,
         );
         if alpha <= 0.0 {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, system, sensor, policy, active_obs, aperture, ws, discrepancy_index
+                model, system, sensor, policy, active_obs, aperture, ws, discrepancy_index, dt
             ));
         }
 
-        let total_dim = system.total_state_dimension();
+        let state_dim = model.x.len();
         let nis = Self::evaluate_telemetry_nis_bounded(
-            total_dim, n_spatial, active_obs, ApertureMode::Inner, sensor.is_independent(), ws
+            state_dim, n_spatial, active_obs, ApertureMode::Inner, sensor.is_independent(), ws,
         ) as f32;
 
-        // Cache uninflated prior mean after `calculate_fading_alpha` (which borrows `ws.alpha_delta_view`).
-        ws.alpha_delta_view.copy_from(&model.x);
+        // Cache uninflated prior mean into `ws.caches.x_prior` (no longer colliding with `frame.delta_view`)
+        ws.caches.x_prior.copy_from(&model.x);
 
         if policy.robust {
             RobustEstimationEngine::inflate_measurement_noise(
-                &ws.scratch_y, &mut ws.scratch_r, &active_obs.valid_mask, policy, &mut ws.transient_obs_scratch, total_elements
+                &ws.obs.y,
+                &mut ws.obs.r,
+                &active_obs.valid_mask,
+                policy,
+                &mut ws.solver.transient_obs,
+                total_elements,
             );
         }
 
-        Self::apply_fading_factor(model, ws, alpha, n_spatial, obs_layer, false);
+        policy.apply_covariance_fade(model, ws, alpha, n_spatial, obs_layer, false);
 
-        let state_dim = model.x.len();
         if sensor.is_independent() && state_dim < active_obs.valid_count_core {
             if let Err(FilterError::SingularMatrix) =
                 Self::execute_woodbury_update(model, ws, 1e-9, total_elements, LM_LAMBDA)
@@ -711,6 +554,7 @@ impl LightweightKalmanFilter {
             Self::execute_joseph_update(model, ws, total_elements)?;
         }
 
+        let total_dim = system.total_state_dimension();
         Ok(TelemetryRecord {
             nis,
             d_kl: Self::evaluate_telemetry_d_kl(&model.x, &model.p, obs_offset, n_spatial, total_dim, ws) as f32,
@@ -730,38 +574,38 @@ impl LightweightKalmanFilter {
         obs_window: &DualApertureWindow,
         aperture: ApertureMode,
         ws: &mut FilterWorkspace,
-        model_ws: &mut OM::ModelWorkspace, 
+        model_ws: &mut OM::ModelWorkspace,
     ) where
         OM: ObservationModel,
     {
         let total_elements = aperture.element_count(obs_window);
 
         sensor.measurement_covariance(
-            &obs_window.grad_x, 
-            &obs_window.grad_y, 
-            &obs_window.coord_x, 
-            &obs_window.coord_y, 
-            &obs_window.valid_mask, 
-            &mut ws.scratch_r, 
+            &obs_window.grad_x,
+            &obs_window.grad_y,
+            &obs_window.coord_x,
+            &obs_window.coord_y,
+            &obs_window.valid_mask,
+            &mut ws.obs.r,
             model_ws,
             total_elements,
         );
 
         if policy.robust {
             RobustEstimationEngine::inflate_measurement_noise(
-                &ws.scratch_y, 
-                &mut ws.scratch_r, 
-                &obs_window.valid_mask, 
-                &policy, 
-                &mut ws.transient_obs_scratch,
+                &ws.obs.y,
+                &mut ws.obs.r,
+                &obs_window.valid_mask,
+                policy,
+                &mut ws.solver.transient_obs,
                 total_elements,
             );
         }
 
-        Self::zero_matrix_rows_by_mask(&obs_window.valid_mask, &mut ws.scratch_h, obs_window, aperture);
-        Self::zero_vector_elements_by_mask(&obs_window.valid_mask, &mut ws.scratch_y, obs_window, aperture);
+        Self::zero_matrix_rows_by_mask(&obs_window.valid_mask, &mut ws.obs.h, obs_window, aperture);
+        Self::zero_vector_elements_by_mask(&obs_window.valid_mask, &mut ws.obs.y, obs_window, aperture);
         if !sensor.is_independent() {
-            Self::mask_covariance_rows(&obs_window.valid_mask, &mut ws.scratch_r, total_elements);
+            Self::mask_covariance_rows(&obs_window.valid_mask, &mut ws.obs.r, total_elements);
         }
     }
 
@@ -772,7 +616,7 @@ impl LightweightKalmanFilter {
         system: &NL,
         sensor: &OM,
         policy: &EstimationPolicy,
-        nl_policy: &NonLinearPolicy, 
+        nl_policy: &NonLinearPolicy,
         obs_window: &DualApertureWindow,
         aperture: ApertureMode,
         ws: &mut FilterWorkspace,
@@ -780,8 +624,8 @@ impl LightweightKalmanFilter {
         dt: f64,
     ) -> Result<usize, FilterError>
     where
-        NL: NonLinearPhysicsModel, 
-        OM: ObservationModel<System = NL>
+        NL: NonLinearPhysicsModel,
+        OM: ObservationModel<System = NL>,
     {
         let mut converged = false;
         let mut iter = 0;
@@ -794,61 +638,62 @@ impl LightweightKalmanFilter {
 
             let state_dim = model.x.len();
             if sensor.is_independent() && state_dim < obs_window.valid_count {
-                ws.delta_x.copy_from(&ws.alpha_x_eulerian);
-                ws.delta_x -= &model.x;
-                ws.scratch_y.gemv(-1.0, &ws.scratch_h, &ws.delta_x, 1.0);
+                ws.solver.delta_x.copy_from(&ws.frame.x_eulerian);
+                ws.solver.delta_x -= &model.x;
+                ws.obs.y.gemv(-1.0, &ws.obs.h, &ws.solver.delta_x, 1.0);
 
                 if iter > 0 {
-                    model.p.copy_from(&ws.p_updated);
+                    model.p.copy_from(&ws.update.p_updated);
                 }
 
-                ws.delta_x.copy_from(&model.x);
-                model.x.copy_from(&ws.alpha_x_eulerian);
+                ws.solver.delta_x.copy_from(&model.x);
+                model.x.copy_from(&ws.frame.x_eulerian);
 
                 match Self::execute_woodbury_update(
-                    model, ws, 1e-9, total_elements, nl_policy.lm_lambda
+                    model, ws, 1e-9, total_elements, nl_policy.lm_lambda,
                 ) {
                     Ok(()) => {
-                        ws.delta_x -= &model.x;
-                        step_norm = ws.delta_x.norm();
+                        ws.solver.delta_x -= &model.x;
+                        step_norm = ws.solver.delta_x.norm();
                     }
                     Err(FilterError::SingularMatrix) => {
-                        model.x.copy_from(&ws.delta_x);
-                        ws.active_r_scratch
+                        model.x.copy_from(&ws.solver.delta_x);
+                        ws.obs.active_r
                             .view_mut((0, 0), (total_elements, total_elements))
-                            .copy_from(&ws.scratch_r.view((0, 0), (total_elements, total_elements)));
+                            .copy_from(&ws.obs.r.view((0, 0), (total_elements, total_elements)));
                         step_norm = Self::execute_lm_gauss_newton(&model.x, &model.p, ws, nl_policy, total_elements)?;
-                        model.x.copy_from(&ws.vector_b);
+                        model.x.copy_from(&ws.solver.vector_b);
                     }
                     Err(e) => return Err(e),
                 }
-                if step_norm < nl_policy.epsilon { converged = true; }
+                if step_norm < nl_policy.epsilon {
+                    converged = true;
+                }
             } else {
-                ws.active_r_scratch
+                ws.obs.active_r
                     .view_mut((0, 0), (total_elements, total_elements))
-                    .copy_from(&ws.scratch_r.view((0, 0), (total_elements, total_elements)));
+                    .copy_from(&ws.obs.r.view((0, 0), (total_elements, total_elements)));
                 step_norm = Self::execute_lm_gauss_newton(&model.x, &model.p, ws, nl_policy, total_elements)?;
-                model.x.copy_from(&ws.vector_b);
-                if step_norm < nl_policy.epsilon { converged = true; }
+                model.x.copy_from(&ws.solver.vector_b);
+                if step_norm < nl_policy.epsilon {
+                    converged = true;
+                }
             }
             iter += 1;
         }
 
         let state_dim = model.x.len();
         if sensor.is_independent() && state_dim < obs_window.valid_count_core {
-            // Form Joseph factor A = I_D - K * H
-            ws.k_times_h_scratch.fill_with_identity();
-            InPlaceGemm::gemm(&mut ws.k_times_h_scratch, -1.0, &ws.scratch_k, &ws.scratch_h, 1.0);
+            ws.update.kh.fill_with_identity();
+            InPlaceGemm::gemm(&mut ws.update.kh, -1.0, &ws.update.k, &ws.obs.h, 1.0);
 
-            // Compute quadratic prior term -> (A * P_prior) * A^T
-            InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.k_times_h_scratch, &model.p, 0.0);
-            InPlaceGemm::gemm_bt_sym(&mut ws.p_updated, 1.0, &ws.state_dim_scratch, &ws.k_times_h_scratch, 0.0);
+            InPlaceGemm::gemm(&mut ws.solver.state_dim_scratch, 1.0, &ws.update.kh, &model.p, 0.0);
+            InPlaceGemm::gemm_bt_sym(&mut ws.update.p_updated, 1.0, &ws.solver.state_dim_scratch, &ws.update.kh, 0.0);
 
-            // Add quadratic sensor noise term -> P_updated += (K * R) * K^T
-            InPlaceGemm::gemm(&mut ws.p_times_ht_prior, 1.0, &ws.scratch_k, &ws.scratch_r, 0.0);
-            InPlaceGemm::gemm_bt_sym(&mut ws.p_updated, 1.0, &ws.p_times_ht_prior, &ws.scratch_k, 1.0);
+            InPlaceGemm::gemm(&mut ws.update.p_ht, 1.0, &ws.update.k, &ws.obs.r, 0.0);
+            InPlaceGemm::gemm_bt_sym(&mut ws.update.p_updated, 1.0, &ws.update.p_ht, &ws.update.k, 1.0);
 
-            model.p.copy_from(&ws.p_updated);
+            model.p.copy_from(&ws.update.p_updated);
         }
 
         Ok(iter)
@@ -864,10 +709,10 @@ impl LightweightKalmanFilter {
         active_elements: usize,
     ) -> Result<f64, FilterError> {
         let state_dim = current_x.len();
-        let h_active = ws.scratch_h.view((0, 0), (active_elements, state_dim));
-        let r_active = ws.active_r_scratch.view((0, 0), (active_elements, active_elements));
-        let mut hp_active = ws.h_times_p_prior.view_mut((0, 0), (active_elements, state_dim));
-        let mut s_active = ws.innovation_covariance_s.view_mut((0, 0), (active_elements, active_elements));
+        let h_active = ws.obs.h.view((0, 0), (active_elements, state_dim));
+        let r_active = ws.obs.active_r.view((0, 0), (active_elements, active_elements));
+        let mut hp_active = ws.update.hp.view_mut((0, 0), (active_elements, state_dim));
+        let mut s_active = ws.update.s.view_mut((0, 0), (active_elements, active_elements));
 
         // Compute projected prior covariance -> H * P_prior (M_s x D)
         InPlaceGemm::gemm(&mut hp_active, 1.0, &h_active, prior_p, 0.0);
@@ -884,29 +729,29 @@ impl LightweightKalmanFilter {
         }
 
         // Factorize S_reg = L * U
-        ws.lu_obs_scratch
+        ws.solver.lu_obs
             .view_mut((0, 0), (active_elements, active_elements))
             .copy_from(&s_active);
-        InPlaceLUP::factorize(&mut ws.lu_obs_scratch, &mut ws.lu_pivots, active_elements)?;
+        InPlaceLUP::factorize(&mut ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_elements)?;
 
-        // Solve S_reg * K^T = (H * P_prior) in-place and transpose into `ws.scratch_k` (D x M_s)
-        InPlaceLUP::solve_matrix(&ws.lu_obs_scratch, &mut ws.lu_pivots, active_elements, &mut hp_active);
-        let mut k_active = ws.scratch_k.view_mut((0, 0), (state_dim, active_elements));
+        // Solve S_reg * K^T = (H * P_prior) in-place and transpose into `ws.update.k` (D x M_s)
+        InPlaceLUP::solve_matrix(&ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_elements, &mut hp_active);
+        let mut k_active = ws.update.k.view_mut((0, 0), (state_dim, active_elements));
         hp_active.transpose_to(&mut k_active);
 
         // Re-center residual around prior anchor x_0 -> y_centered = y - H * (x_0 - x_iter)
-        ws.delta_x.copy_from(&ws.alpha_x_eulerian);
-        ws.delta_x -= current_x;
-        let mut y_active = ws.scratch_y.rows_mut(0, active_elements);
-        y_active.gemv(-1.0, &h_active, &ws.delta_x, 1.0);
+        ws.solver.delta_x.copy_from(&ws.frame.x_eulerian);
+        ws.solver.delta_x -= current_x;
+        let mut y_active = ws.obs.y.rows_mut(0, active_elements);
+        y_active.gemv(-1.0, &h_active, &ws.solver.delta_x, 1.0);
 
         // Compute next Gauss-Newton iterate -> x_{next} = x_0 + K * y_centered
-        ws.vector_b.copy_from(&ws.alpha_x_eulerian);
-        ws.vector_b.gemv(1.0, &k_active, &y_active, 1.0);
+        ws.solver.vector_b.copy_from(&ws.frame.x_eulerian);
+        ws.solver.vector_b.gemv(1.0, &k_active, &y_active, 1.0);
 
-        ws.delta_x.copy_from(&ws.vector_b);
-        ws.delta_x -= current_x;
-        Ok(ws.delta_x.norm())
+        ws.solver.delta_x.copy_from(&ws.solver.vector_b);
+        ws.solver.delta_x -= current_x;
+        Ok(ws.solver.delta_x.norm())
     }
 
     /// Executes an Iterated Extended Kalman Filter (IEKF) update for non-linear observation physics.
@@ -933,81 +778,83 @@ impl LightweightKalmanFilter {
 
         if !aperture.verify_rank_conditioning(active_obs, n_spatial) {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, system, sensor, policy, active_obs, aperture, ws, f64::INFINITY
+                model, system, sensor, policy, active_obs, aperture, ws, f64::INFINITY, dt
             ));
         }
 
-        // Evaluate true non-linear observation physics h(x_prior) and Jacobian H_nl into `ws.scratch_y` and `ws.scratch_h` first.
+        // Evaluate true non-linear observation physics h(x_prior) and Jacobian H_nl into `ws.obs.y` and `ws.obs.h` first.
         system.evaluate_observation_physics(model, active_obs, aperture, ws, dt)?;
 
-        // Mask invalid elements in `ws.scratch_y` and preserve the true non-linear innovation in `ws.prior_innovation`.
-        Self::zero_vector_elements_by_mask(&active_obs.valid_mask, &mut ws.scratch_y, active_obs, aperture);
-        ws.prior_innovation.copy_from(&ws.scratch_y);
+        // Mask invalid elements in `ws.obs.y` and preserve the true non-linear innovation in `ws.caches.prior_innovation`.
+        Self::zero_vector_elements_by_mask(&active_obs.valid_mask, &mut ws.obs.y, active_obs, aperture);
+        ws.caches.prior_innovation.copy_from(&ws.obs.y);
 
-        // Park H_nl in idle `ws.h_times_p_prior` via O(1) zero-allocation pointer swap, then build linear Eulerian H in `ws.scratch_h` for alpha WLS.
-        std::mem::swap(&mut ws.scratch_h, &mut ws.h_times_p_prior);
-        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.scratch_h, total_elements);
+        // Park H_nl in idle `ws.update.hp` via O(1) pointer swap, then build linear Eulerian H in `ws.obs.h` for alpha WLS.
+        std::mem::swap(&mut ws.obs.h, &mut ws.update.hp);
+        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.obs.h, total_elements);
         sensor.measurement_covariance(
             &active_obs.grad_x,
             &active_obs.grad_y,
             &active_obs.coord_x,
             &active_obs.coord_y,
             &active_obs.valid_mask,
-            &mut ws.scratch_r,
+            &mut ws.obs.r,
             model_ws,
             total_elements,
         );
-        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.scratch_h, active_obs, aperture);
+        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.obs.h, active_obs, aperture);
         if !sensor.is_independent() {
-            Self::mask_covariance_rows(&active_obs.valid_mask, &mut ws.scratch_r, total_elements);
+            Self::mask_covariance_rows(&active_obs.valid_mask, &mut ws.obs.r, total_elements);
         }
-        ws.p_prior_cache.copy_from(&model.p);
+        ws.caches.p_prior.copy_from(&model.p);
 
         let (alpha, discrepancy_index) = Self::calculate_fading_alpha(
-            model, system, sensor, policy, active_obs, aperture, ws,  0.0, dt
+            model, system, sensor, policy, active_obs, aperture, ws, 0.0, dt,
         );
-        std::mem::swap(&mut ws.scratch_h, &mut ws.h_times_p_prior);
+        std::mem::swap(&mut ws.obs.h, &mut ws.update.hp);
 
         if alpha <= 0.0 {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, system, sensor, policy, active_obs, aperture, ws, discrepancy_index
+                model, system, sensor, policy, active_obs, aperture, ws, discrepancy_index, dt
             ));
         }
 
-        // Compute prior NIS on uninflated sensor noise while ws.scratch_h holds H_nl
-        let total_dim = system.total_state_dimension();
-        let nis = Self::evaluate_telemetry_nis_bounded(total_dim, n_spatial, active_obs, ApertureMode::Inner, sensor.is_independent(), ws) as f32;
+        // Compute prior NIS on uninflated sensor noise while ws.obs.h holds H_nl
+        let state_dim = model.x.len();
+        let nis = Self::evaluate_telemetry_nis_bounded(
+            state_dim, n_spatial, active_obs, ApertureMode::Inner, sensor.is_independent(), ws,
+        ) as f32;
 
-        Self::apply_fading_factor(model, ws, alpha, n_spatial, 0, false);
+        policy.apply_covariance_fade(model, ws, alpha, n_spatial, 0, false);
 
         // Unwind prior mean into Eulerian (0, 0) frame so `x_prior` matches post-update Eulerian `model.x`
         system.lagrangian_to_eulerian(model, ws, dt)?;
-        ws.alpha_delta_view.copy_from(&ws.alpha_x_eulerian);
+        ws.caches.x_prior.copy_from(&ws.frame.x_eulerian);
 
-        // Cache inflated P_prior in ws.p_updated and prior mean anchor x_0 in ws.alpha_x_eulerian
-        ws.p_updated.copy_from(&model.p);
-        ws.alpha_x_eulerian.copy_from(&model.x);
+        // Cache inflated P_prior in ws.update.p_updated and prior mean anchor x_0 in ws.frame.x_eulerian
+        ws.update.p_updated.copy_from(&model.p);
+        ws.frame.x_eulerian.copy_from(&model.x);
 
         let iters_executed = Self::execute_iekf_optimization(
-            model, system, sensor, policy, nl_policy, active_obs, aperture, ws, model_ws, dt
+            model, system, sensor, policy, nl_policy, active_obs, aperture, ws, model_ws, dt,
         )?;
 
         // Re-center posterior Lagrangian estimate onto the globally fixed (0, 0) Eulerian cell origin
         system.lagrangian_to_eulerian(model, ws, dt)?;
-        model.x.copy_from(&ws.alpha_x_eulerian);
-        model.p.copy_from(&ws.alpha_p_eulerian);
+        model.x.copy_from(&ws.frame.x_eulerian);
+        model.p.copy_from(&ws.frame.p_eulerian);
         model.enforce_covariance_symmetry();
 
         // Build masked linear Eulerian H at (coord_x, coord_y) so posterior RMSE is evaluated directly
-        // against the re-centered Eulerian surface and ws.scratch_h stays masked
-        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.scratch_h, total_elements);
-        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.scratch_h, active_obs, aperture);
+        sensor.measurement_matrix(system, &active_obs.coord_x, &active_obs.coord_y, &mut ws.obs.h, total_elements);
+        Self::zero_matrix_rows_by_mask(&active_obs.valid_mask, &mut ws.obs.h, active_obs, aperture);
 
+        let total_dim = system.total_state_dimension();
         let d_kl = Self::evaluate_telemetry_d_kl(
             &model.x, &model.p, 0, n_spatial, total_dim, ws,
         ) as f32;
         let rmse = Self::evaluate_telemetry_rmse_bounded(
-            &model.x, active_obs, ApertureMode::Inner, ws
+            &model.x, active_obs, ApertureMode::Inner, ws,
         ) as f32;
 
         Ok(TelemetryRecord {
@@ -1118,24 +965,24 @@ impl LightweightKalmanFilter {
         active_elements: usize,
     ) -> Result<(), FilterError> {
         let state_dim = model.x.len();
-        ws.alpha_x_eulerian.copy_from(&model.x);
+        ws.frame.x_eulerian.copy_from(&model.x);
 
         let _ = Self::execute_lm_gauss_newton(&model.x, &model.p, ws, nl_policy, active_elements)?;
-        model.x.copy_from(&ws.vector_b);
+        model.x.copy_from(&ws.solver.vector_b);
 
-        let h_active = ws.scratch_h.view((0, 0), (active_elements, state_dim));
-        let r_active = ws.active_r_scratch.view((0, 0), (active_elements, active_elements));
-        let k_active = ws.scratch_k.view((0, 0), (state_dim, active_elements));
+        let h_active = ws.obs.h.view((0, 0), (active_elements, state_dim));
+        let r_active = ws.obs.active_r.view((0, 0), (active_elements, active_elements));
+        let k_active = ws.update.k.view((0, 0), (state_dim, active_elements));
 
-        ws.k_times_h_scratch.fill_with_identity();
-        InPlaceGemm::gemm(&mut ws.k_times_h_scratch, -1.0, &k_active, &h_active, 1.0);
-        InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.k_times_h_scratch, &model.p, 0.0);
-        InPlaceGemm::gemm_bt_sym(&mut ws.p_updated, 1.0, &ws.state_dim_scratch, &ws.k_times_h_scratch, 0.0);
+        ws.update.kh.fill_with_identity();
+        InPlaceGemm::gemm(&mut ws.update.kh, -1.0, &k_active, &h_active, 1.0);
+        InPlaceGemm::gemm(&mut ws.solver.state_dim_scratch, 1.0, &ws.update.kh, &model.p, 0.0);
+        InPlaceGemm::gemm_bt_sym(&mut ws.update.p_updated, 1.0, &ws.solver.state_dim_scratch, &ws.update.kh, 0.0);
 
-        let mut k_r_active = ws.p_times_ht_prior.view_mut((0, 0), (state_dim, active_elements));
+        let mut k_r_active = ws.update.p_ht.view_mut((0, 0), (state_dim, active_elements));
         InPlaceGemm::gemm(&mut k_r_active, 1.0, &k_active, &r_active, 0.0);
-        InPlaceGemm::gemm_bt_sym(&mut ws.p_updated, 1.0, &k_r_active, &k_active, 1.0);
-        model.p.copy_from(&ws.p_updated);
+        InPlaceGemm::gemm_bt_sym(&mut ws.update.p_updated, 1.0, &k_r_active, &k_active, 1.0);
+        model.p.copy_from(&ws.update.p_updated);
         Ok(())
     }
 
@@ -1545,32 +1392,30 @@ impl LightweightKalmanFilter {
             .get_translation_velocity_indices()
             .ok_or(FilterError::DimensionMismatch)?;
 
-        // Evaluate adaptive alpha & prior NIS on the stationary Inner core
-        // using the uncorrupted prior predicted velocity `(vx_prior, vy_prior)` before committing Stage 1 alignment.
         let inner_count = core_window.gather_inner_core(obs_window);
         let inner_ap = ApertureMode::Inner;
 
         schema.evaluate_observation_physics(model, core_window, inner_ap, ws, dt)?;
-        Self::zero_vector_elements_by_mask(&core_window.valid_mask, &mut ws.scratch_y, core_window, inner_ap);
-        ws.prior_innovation.rows_mut(0, inner_count).copy_from(&ws.scratch_y.rows(0, inner_count));
+        Self::zero_vector_elements_by_mask(&core_window.valid_mask, &mut ws.obs.y, core_window, inner_ap);
+        ws.caches.prior_innovation.rows_mut(0, inner_count).copy_from(&ws.obs.y.rows(0, inner_count));
 
-        std::mem::swap(&mut ws.scratch_h, &mut ws.h_times_p_prior);
-        sensor.measurement_matrix(schema, &core_window.coord_x, &core_window.coord_y, &mut ws.scratch_h, inner_count);
+        std::mem::swap(&mut ws.obs.h, &mut ws.update.hp);
+        sensor.measurement_matrix(schema, &core_window.coord_x, &core_window.coord_y, &mut ws.obs.h, inner_count);
         sensor.measurement_covariance(
             &core_window.grad_x,
             &core_window.grad_y,
             &core_window.coord_x,
             &core_window.coord_y,
             &core_window.valid_mask,
-            &mut ws.scratch_r,
+            &mut ws.obs.r,
             model_ws,
             inner_count,
         );
-        Self::zero_matrix_rows_by_mask(&core_window.valid_mask, &mut ws.scratch_h, core_window, inner_ap);
+        Self::zero_matrix_rows_by_mask(&core_window.valid_mask, &mut ws.obs.h, core_window, inner_ap);
         if !sensor.is_independent() {
-            Self::mask_covariance_rows(&core_window.valid_mask, &mut ws.scratch_r, inner_count);
+            Self::mask_covariance_rows(&core_window.valid_mask, &mut ws.obs.r, inner_count);
         }
-        ws.p_prior_cache.copy_from(&model.p);
+        ws.caches.p_prior.copy_from(&model.p);
 
         let dvx = model.x[vx_idx] - vx_aligned;
         let dvy = model.x[vy_idx] - vy_aligned;
@@ -1582,27 +1427,26 @@ impl LightweightKalmanFilter {
             (p_yy * dvx * dvx - 2.0 * p_xy * dvx * dvy + p_xx * dvy * dvy) / det_pv;
 
         let (alpha, discrepancy_index) = Self::calculate_fading_alpha(
-            model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_vel, dt
+            model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_vel, dt,
         );
-        std::mem::swap(&mut ws.scratch_h, &mut ws.h_times_p_prior);
+        std::mem::swap(&mut ws.obs.h, &mut ws.update.hp);
 
         if alpha <= 0.0 {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_index,
+                model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_index, dt
             ));
         }
 
-        // Compute prior NIS on the stationary inner core before committing Stage 1 alignment
-        let total_dim = schema.total_state_dimension();
-        let nis = Self::evaluate_telemetry_nis_bounded(total_dim, n_spatial, core_window, inner_ap, sensor.is_independent(), ws) as f32;
+        let state_dim = model.x.len();
+        let nis = Self::evaluate_telemetry_nis_bounded(
+            state_dim, n_spatial, core_window, inner_ap, sensor.is_independent(), ws,
+        ) as f32;
 
         // Cache Eulerian prior mean before Stage 1 velocity alignment mutates `model.x`
         schema.lagrangian_to_eulerian(model, ws, dt)?;
-        ws.alpha_delta_view.copy_from(&ws.alpha_x_eulerian);
+        ws.caches.x_prior.copy_from(&ws.frame.x_eulerian);
 
-        // Commit Stage 1 aligned velocity and posterior velocity covariance now that structural continuity is verified
-        model.x[vx_idx] = vx_aligned;
-        // Commit Stage 1 aligned velocity and posterior velocity covariance now that structural continuity is verified
+        // Commit Stage 1 aligned velocity and posterior velocity covariance
         model.x[vx_idx] = vx_aligned;
         model.x[vy_idx] = vy_aligned;
         model.p[(vx_idx, vx_idx)] = pv_post_xx;
@@ -1610,10 +1454,8 @@ impl LightweightKalmanFilter {
         model.p[(vy_idx, vx_idx)] = pv_post_xy;
         model.p[(vy_idx, vy_idx)] = pv_post_yy;
 
-        // Apply centralized fading across all non-spatial tiers (including velocity)
-        Self::apply_fading_factor(model, ws, alpha, n_spatial, 0, false);
+        policy.apply_covariance_fade(model, ws, alpha, n_spatial, 0, false);
 
-        // Gather shifted parcel core W_s(v_aligned) into `core_window` (0..shifted_count <= M_inner)
         let mut shifted_count = core_window.gather_shifted_core(obs_window, vx_aligned, vy_aligned, dt);
         if shifted_count < n_spatial + 2 {
             shifted_count = core_window.gather_inner_core(obs_window);
@@ -1623,47 +1465,46 @@ impl LightweightKalmanFilter {
         Self::synchronize_iteration(sensor, policy, core_window, inner_ap, ws, model_ws);
 
         for row in 0..shifted_count {
-            ws.scratch_h[(row, vx_idx)] = 0.0;
-            ws.scratch_h[(row, vy_idx)] = 0.0;
+            ws.obs.h[(row, vx_idx)] = 0.0;
+            ws.obs.h[(row, vy_idx)] = 0.0;
         }
 
-        let state_dim = model.x.len();
         let update_res = if sensor.is_independent() && state_dim < shifted_count {
             match Self::execute_woodbury_update(model, ws, 1e-9, shifted_count, nl_policy.lm_lambda) {
                 Ok(()) => Ok(()),
                 Err(FilterError::SingularMatrix) => {
-                    ws.active_r_scratch
+                    ws.obs.active_r
                         .view_mut((0, 0), (shifted_count, shifted_count))
-                        .copy_from(&ws.scratch_r.view((0, 0), (shifted_count, shifted_count)));
+                        .copy_from(&ws.obs.r.view((0, 0), (shifted_count, shifted_count)));
                     Self::apply_joseph_dense_update(model, ws, nl_policy, shifted_count)
                 }
                 Err(e) => Err(e),
             }
         } else {
-            ws.active_r_scratch
+            ws.obs.active_r
                 .view_mut((0, 0), (shifted_count, shifted_count))
-                .copy_from(&ws.scratch_r.view((0, 0), (shifted_count, shifted_count)));
+                .copy_from(&ws.obs.r.view((0, 0), (shifted_count, shifted_count)));
             Self::apply_joseph_dense_update(model, ws, nl_policy, shifted_count)
         };
 
         if let Err(FilterError::SingularMatrix) = update_res {
             return Ok(Self::handle_catastrophic_recovery_fallback(
-                model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_index,
+                model, schema, sensor, policy, core_window, inner_ap, ws, discrepancy_index, dt
             ));
         }
         update_res?;
 
         schema.lagrangian_to_eulerian(model, ws, dt)?;
-        model.x.copy_from(&ws.alpha_x_eulerian);
-        model.p.copy_from(&ws.alpha_p_eulerian);
+        model.x.copy_from(&ws.frame.x_eulerian);
+        model.p.copy_from(&ws.frame.p_eulerian);
         model.enforce_covariance_symmetry();
 
-        // Gather stationary inner core for post-update Eulerian RMSE
         let inner_count = core_window.gather_inner_core(obs_window);
-        sensor.measurement_matrix(schema, &core_window.coord_x, &core_window.coord_y, &mut ws.scratch_h, inner_count);
-        Self::zero_matrix_rows_by_mask(&core_window.valid_mask, &mut ws.scratch_h, core_window, inner_ap);
+        sensor.measurement_matrix(schema, &core_window.coord_x, &core_window.coord_y, &mut ws.obs.h, inner_count);
+        Self::zero_matrix_rows_by_mask(&core_window.valid_mask, &mut ws.obs.h, core_window, inner_ap);
 
-         let d_kl = Self::evaluate_telemetry_d_kl(&model.x, &model.p, 0, n_spatial, total_dim, ws) as f32;
+        let total_dim = schema.total_state_dimension();
+        let d_kl = Self::evaluate_telemetry_d_kl(&model.x, &model.p, 0, n_spatial, total_dim, ws) as f32;
         let rmse = Self::evaluate_telemetry_rmse_bounded(&model.x, core_window, inner_ap, ws) as f32;
 
         Ok(TelemetryRecord {
@@ -1754,34 +1595,36 @@ impl LightweightKalmanFilter {
             return (1.0, 0.0);
         }
 
-        ws.lu_state_scratch
-            .view_mut((0, 0), (n_spatial, n_spatial))
-            .copy_from(&ws.matrix_a.view((0, 0), (n_spatial, n_spatial)));
-        if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial).is_err() {
-            return (1.0, 0.0);
+        if policy.wls_anchored {
+            ws.solver.lu_state
+                .view_mut((0, 0), (n_spatial, n_spatial))
+                .copy_from(&ws.solver.matrix_a.view((0, 0), (n_spatial, n_spatial)));
+            if InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial).is_err() {
+                return (1.0, 0.0);
+            }
+            let mut p_wls_view = ws.solver.p_wls.view_mut((0, 0), (n_spatial, n_spatial));
+            p_wls_view.fill_with_identity();
+            InPlaceLUP::solve_matrix(&ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial, &mut p_wls_view);
         }
-        let mut p_wls_view = ws.nested_normal_matrix.view_mut((0, 0), (n_spatial, n_spatial));
-        p_wls_view.fill_with_identity();
-        InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial, &mut p_wls_view);
 
         if system.lagrangian_to_eulerian(model, ws, dt).is_err() {
             return (1.0, 0.0);
         }
 
-        let mut delta_x_view = ws.alpha_delta_view.rows_mut(0, n_spatial);
+        let mut delta_x_view = ws.frame.delta_view.rows_mut(0, n_spatial);
         for i in 0..n_spatial {
-            delta_x_view[i] = ws.alpha_x_eulerian[obs_offset + i] - ws.scratch_x[i];
+            delta_x_view[i] = ws.frame.x_eulerian[obs_offset + i] - ws.solver.scratch_x[i];
         }
 
-        let p_sub = ws.alpha_p_eulerian.view((obs_offset, obs_offset), (n_spatial, n_spatial));
-        ws.lu_state_scratch.view_mut((0, 0), (n_spatial, n_spatial)).copy_from(&p_sub);
-        if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial).is_err() {
+        let p_sub = ws.frame.p_eulerian.view((obs_offset, obs_offset), (n_spatial, n_spatial));
+        ws.solver.lu_state.view_mut((0, 0), (n_spatial, n_spatial)).copy_from(&p_sub);
+        if InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial).is_err() {
             return (1.0, 0.0);
         }
 
-        let mut weight_vector = ws.vector_b.rows_mut(0, n_spatial);
+        let mut weight_vector = ws.solver.vector_b.rows_mut(0, n_spatial);
         weight_vector.copy_from(&delta_x_view);
-        InPlaceLUP::solve_vector(&ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial, &mut weight_vector);
+        InPlaceLUP::solve_vector(&ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial, &mut weight_vector);
 
         let dof = if extra_discrepancy > 0.0 {
             (n_spatial + 2) as f64
@@ -1789,79 +1632,9 @@ impl LightweightKalmanFilter {
             n_spatial.max(1) as f64
         };
         let discrepancy_index = (delta_x_view.dot(&weight_vector) + extra_discrepancy) / dof;
-        if discrepancy_index <= policy.c0 {
-            return (1.0, discrepancy_index);
-        }
+        let alpha = policy.compute_fading_alpha(discrepancy_index);
 
-        let alpha = match policy.c1 {
-            Some(upper_limit) => {
-                if discrepancy_index >= upper_limit {
-                    0.0
-                } else {
-                    let span = upper_limit - policy.c0;
-                    ((upper_limit - discrepancy_index) / span).clamp(0.0, 1.0)
-                }
-            }
-            None => {
-                let ratio = policy.c0 / discrepancy_index;
-                (ratio * ratio).clamp(0.0, 1.0)
-            }
-        };
         (alpha, discrepancy_index)
-    }
-
-    /// Centralized fading-memory relaxation anchored to the single-epoch WLS covariance
-    /// `P_WLS` stored in `ws.nested_normal_matrix[0..n_spatial, 0..n_spatial]`:
-    /// P_spatial <- alpha * P_spatial + (1 - alpha) * P_WLS
-    /// P_kin     <- (alpha + (1 - alpha) * Tr(P_WLS) / Tr(P_spatial_prior)) * P_kin
-    #[inline]
-    fn apply_fading_factor(
-        model: &mut LightweightStateModel,
-        ws: &FilterWorkspace,
-        alpha: f64,
-        n_spatial: usize,
-        obs_layer: usize,
-        exclude_trailing_vel: bool,
-    ) {
-        if alpha >= 1.0 {
-            return;
-        }
-
-        let total_dim = model.x.len();
-        let obs_offset = obs_layer * n_spatial;
-        let active_dim = if exclude_trailing_vel && total_dim > n_spatial + 2 {
-            total_dim - 2
-        } else {
-            total_dim
-        };
-
-        let p_wls = ws.nested_normal_matrix.view((0, 0), (n_spatial, n_spatial));
-        let tr_prior = model.p.view((obs_offset, obs_offset), (n_spatial, n_spatial)).trace();
-        let tr_wls = p_wls.trace();
-        let one_minus_alpha = 1.0 - alpha;
-
-        // Inject sensor-grounded WLS uncertainty into the observed layer block (Layer 0 or Layer 1)
-        for r in 0..n_spatial {
-            for c in 0..n_spatial {
-                model.p[(obs_offset + r, obs_offset + c)] += one_minus_alpha * p_wls[(r, c)];
-            }
-        }
-
-        // For spatial sensors (obs_layer == 0), scale kinematic tiers; for rate sensors (obs_layer == 1),
-        // preserve Layer 0 DEM/LiDAR elevation covariance untouched.
-        if obs_layer == 0 && active_dim > n_spatial && tr_prior > 0.0 {
-            let rate_scale = 1.0 + one_minus_alpha * (tr_wls / tr_prior);
-            for r in n_spatial..active_dim {
-                for c in 0..active_dim {
-                    model.p[(r, c)] *= rate_scale;
-                }
-            }
-            for r in 0..n_spatial {
-                for c in n_spatial..active_dim {
-                    model.p[(r, c)] *= rate_scale;
-                }
-            }
-        }
     }
 
     /// Resets a divergent cell via WLS and returns reset telemetry metrics.
@@ -1875,6 +1648,7 @@ impl LightweightKalmanFilter {
         aperture: ApertureMode,
         ws: &mut FilterWorkspace,
         discrepancy_index: f64,
+        dt: f64,
     ) -> TelemetryRecord
     where
         SM: SystemModel,
@@ -1884,7 +1658,6 @@ impl LightweightKalmanFilter {
         let obs_layer = sensor.observed_layer();
 
         if !sensor.can_initialize() {
-            // Rate-only sensor (InSAR) divergence: reset velocity/kinematic states without corrupting Layer 0 elevation
             let n_spatial = system.observable_spatial_dimension();
             let total_dim = system.total_state_dimension();
             let wls_ok = Self::estimate_state_via_wls(system, sensor, obs_window, aperture, ws, obs_layer).is_ok();
@@ -1900,7 +1673,7 @@ impl LightweightKalmanFilter {
             if wls_ok {
                 let obs_offset = obs_layer * n_spatial;
                 for i in 0..n_spatial {
-                    model.x[obs_offset + i] = ws.scratch_x[i];
+                    model.x[obs_offset + i] = ws.solver.scratch_x[i];
                 }
             }
             system.clear_prior_diagonals(model);
@@ -1911,9 +1684,15 @@ impl LightweightKalmanFilter {
             let wls_succeeded = Self::estimate_state_via_wls(system, sensor, obs_window, aperture, ws, 0).is_ok();
 
             Self::force_catastrophic_recovery(
-                model, system,
-                policy, ws, wls_succeeded,
-                fallback_central_z, sensor.sensor_error_z(), active_dim,
+                model,
+                system,
+                policy,
+                ws,
+                wls_succeeded,
+                fallback_central_z,
+                sensor.sensor_error_z(),
+                active_dim,
+                dt,
             );
         }
 
@@ -1938,74 +1717,20 @@ impl LightweightKalmanFilter {
         fallback_central_z: f64,
         sensor_error_z: f64,
         active_dim: usize,
+        dt: f64,
     ) {
-        let total_dim = system.total_state_dimension();
         let n_spatial = system.observable_spatial_dimension();
 
+        model.x.fill(0.0);
         if wls_succeeded {
-            model.x.fill(0.0);
             for i in 0..n_spatial {
-                model.x[i] = ws.scratch_x[i];
+                model.x[i] = ws.solver.scratch_x[i];
             }
         } else {
-            model.x.fill(0.0);
-            model.x[0] = fallback_central_z; 
+            model.x[0] = fallback_central_z;
         }
 
-        let err_z_sq = sensor_error_z * sensor_error_z;
-
-        ws.scratch_h.transpose_to(&mut ws.p_times_ht_prior);
-        let h_active_view = ws.scratch_h.view((0, 0), (active_dim, ws.scratch_h.ncols()));
-        let x_design = h_active_view.columns(0, n_spatial);
-        let xt_design = ws.p_times_ht_prior.view((0, 0), (n_spatial, active_dim));
-
-        // Assemble spatial Fisher Information Gram matrix: A[0..S, 0..S] = X_design^T * X_design
-        ws.matrix_a.fill(0.0);
-        InPlaceGemm::gemm(&mut ws.matrix_a.view_mut((0, 0), (n_spatial, n_spatial)), 1.0, &xt_design, &x_design, 0.0);
-        
-        // Pad trailing kinematic/advection diagonal entries with 1.0 so full D x D matrix is invertible
-        for i in n_spatial..total_dim {
-            ws.matrix_a[(i, i)] = 1.0;
-        }
-
-        ws.state_dim_scratch.fill_with_identity();
-        model.p.fill(0.0);
-        
-        ws.lu_state_scratch.view_mut((0, 0), (total_dim, total_dim)).copy_from(&ws.matrix_a);
-
-        if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, total_dim).is_ok() {
-            // Invert Gram matrix in-place: identity_block = (X_design^T * X_design)^-1
-            let mut identity_block = ws.state_dim_scratch.view_mut((0, 0), (total_dim, total_dim));
-            InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &ws.lu_pivots, total_dim, &mut identity_block);
-            
-            // Scale by sensor noise variance sigma_z^2 and add geometric dilution entropy floor
-            let geometric_uncertainty = identity_block.view((0, 0), (n_spatial, n_spatial)).trace() / n_spatial as f64;
-            let dynamic_floor = err_z_sq * geometric_uncertainty;
-            
-            for r in 0..n_spatial {
-                for c in 0..n_spatial {
-                    model.p[(r, c)] = identity_block[(r, c)] * err_z_sq;
-                    if r == c {
-                        model.p[(r, c)] += dynamic_floor.max(err_z_sq); 
-                    }
-                }
-            }
-            
-            for i in n_spatial..total_dim {
-                model.p[(i, i)] = policy.init_p_diag;
-            }
-            system.clear_prior_diagonals(model);
-        } else if !ws.transition_matrix.iter().all(|&v| v == 0.0) {
-            // Fallback: Kinematic transition covariance expansion -> P = F * F^T
-            InPlaceGemm::gemm_bt_sym(&mut model.p, 1.0, &ws.transition_matrix, &ws.transition_matrix, 0.0);
-        } else {
-            for i in 0..total_dim {
-                // Final fallback: Uniform diagonal baseline floor -> P = init_p_diag * I_D
-                model.p[(i, i)] = policy.init_p_diag;
-            }
-            system.clear_prior_diagonals(model);
-        }
-
+        policy.reset_divergent_covariance(model, system, ws, sensor_error_z, active_dim, dt);
         model.enforce_covariance_symmetry();
     }
 
@@ -2026,51 +1751,51 @@ impl LightweightKalmanFilter {
         }
 
         let prior_block = ws
-            .p_prior_cache
+            .caches
+            .p_prior
             .view((obs_offset, obs_offset), (n_spatial, n_spatial));
         let post_block = model_p.view((obs_offset, obs_offset), (n_spatial, n_spatial));
 
-        ws.lu_state_scratch
+        ws.solver.lu_state
             .view_mut((0, 0), (n_spatial, n_spatial))
             .copy_from(&prior_block);
-        if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial).is_err() {
+        if InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial).is_err() {
             return 0.0;
         }
 
         let mut ln_det_prior = 0.0;
         for i in 0..n_spatial {
-            let diag = ws.lu_state_scratch[(i, i)].abs();
+            let diag = ws.solver.lu_state[(i, i)].abs();
             if diag <= 1e-15 {
                 return 0.0;
             }
             ln_det_prior += diag.ln();
         }
 
-        // Mean-shift term: (x_post - x_prior)^T * P_prior^-1 * (x_post - x_prior)
-        let mut dx = ws.vector_b.rows_mut(0, n_spatial);
-        let mut solved_dx = ws.scratch_x.rows_mut(0, n_spatial);
+        let mut dx = ws.solver.vector_b.rows_mut(0, n_spatial);
+        let mut solved_dx = ws.solver.scratch_x.rows_mut(0, n_spatial);
         for i in 0..n_spatial {
-            let diff = model_x[obs_offset + i] - ws.alpha_delta_view[obs_offset + i];
+            let diff = model_x[obs_offset + i] - ws.caches.x_prior[obs_offset + i];
             dx[i] = diff;
             solved_dx[i] = diff;
         }
-        InPlaceLUP::solve_vector(&ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial, &mut solved_dx);
+        InPlaceLUP::solve_vector(&ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial, &mut solved_dx);
         let mean_term = dx.dot(&solved_dx);
 
-        // Covariance contraction trace: Tr(P_prior^-1 * P_post)
         let mut x_view = ws
-            .k_times_h_scratch
+            .update
+            .kh
             .view_mut((0, 0), (n_spatial, n_spatial));
         x_view.copy_from(&post_block);
-        InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &mut ws.lu_pivots, n_spatial, &mut x_view);
+        InPlaceLUP::solve_matrix(&ws.solver.lu_state, &mut ws.solver.lu_pivots, n_spatial, &mut x_view);
         let trace_term = x_view.trace();
 
-        ws.lu_state_scratch
+        ws.solver.lu_state
             .view_mut((0, 0), (n_spatial, n_spatial))
             .copy_from(&post_block);
         let Ok(ln_det_post) = InPlaceDeterminant::log_abs_determinant(
-            &mut ws.lu_state_scratch,
-            &mut ws.lu_pivots,
+            &mut ws.solver.lu_state,
+            &mut ws.solver.lu_pivots,
             n_spatial,
         ) else {
             return 0.0;
@@ -2089,7 +1814,7 @@ impl LightweightKalmanFilter {
     /// in O(D^3 + D^2 M) via Woodbury for diagonal sensor noise when D < M, or O(M^3) dense otherwise.
     #[inline(always)]
     fn evaluate_telemetry_nis_bounded(
-        total_dim: usize,
+        state_dim: usize,
         n_spatial: usize,
         obs_window: &DualApertureWindow,
         aperture: ApertureMode,
@@ -2097,24 +1822,23 @@ impl LightweightKalmanFilter {
         ws: &mut FilterWorkspace,
     ) -> f64 {
         let active_dim = aperture.element_count(obs_window);
-        if total_dim == 0 || n_spatial == 0 || active_dim == 0 {
+        if state_dim == 0 || n_spatial == 0 || active_dim == 0 {
             return 0.0;
         }
 
-        if is_independent && total_dim < active_dim {
-            // Invert cached uninflated prior covariance -> w_inv_p = P_prior^-1 (D x D)
-            ws.w_inv_p.fill_with_identity();
-            ws.lu_state_scratch
-                .view_mut((0, 0), (total_dim, total_dim))
-                .copy_from(&ws.p_prior_cache);
-            if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, total_dim).is_err() {
+        if is_independent && state_dim < active_dim {
+            ws.update.w_inv_p.fill_with_identity();
+            ws.solver.lu_state
+                .view_mut((0, 0), (state_dim, state_dim))
+                .copy_from(&ws.caches.p_prior.view((0, 0), (state_dim, state_dim)));
+            if InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim).is_err() {
                 return 0.0;
             }
-            InPlaceLUP::solve_matrix(&ws.lu_state_scratch, &mut ws.lu_pivots, total_dim, &mut ws.w_inv_p);
+            InPlaceLUP::solve_matrix(&ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim, &mut ws.update.w_inv_p);
 
-            let mut w_ht_r_inv_active = ws.w_ht_r_inv.view_mut((0, 0), (total_dim, active_dim));
-            let mut h_sub_active = ws.h_times_p_prior.view_mut((0, 0), (active_dim, total_dim));
-            let mut h_r_y = ws.vector_b.rows_mut(0, total_dim);
+            let mut w_ht_r_inv_active = ws.update.w_ht_r_inv.view_mut((0, 0), (state_dim, active_dim));
+            let mut h_sub_active = ws.update.hp.view_mut((0, 0), (active_dim, state_dim));
+            let mut h_r_y = ws.solver.vector_b.rows_mut(0, state_dim);
             h_r_y.fill(0.0);
 
             let mut sum_y_r_inv_y = 0.0;
@@ -2122,14 +1846,14 @@ impl LightweightKalmanFilter {
 
             for r_loc in 0..active_dim {
                 let r_glob = aperture.map_index(r_loc, obs_window);
-                let y_i = ws.prior_innovation[r_glob];
-                let r_ii = ws.scratch_r[(r_glob, r_glob)];
+                let y_i = ws.caches.prior_innovation[r_glob];
+                let r_ii = ws.obs.r[(r_glob, r_glob)];
                 let w_i = if r_ii <= 1e-9 { max_stable_weight } else { 1.0 / r_ii };
 
                 sum_y_r_inv_y += y_i * w_i * y_i;
 
-                for d in 0..total_dim {
-                    let h_ir = ws.scratch_h[(r_glob, d)];
+                for d in 0..state_dim {
+                    let h_ir = ws.obs.h[(r_glob, d)];
                     let wh = w_i * h_ir;
                     h_sub_active[(r_loc, d)] = h_ir;
                     w_ht_r_inv_active[(d, r_loc)] = wh;
@@ -2137,25 +1861,24 @@ impl LightweightKalmanFilter {
                 }
             }
 
-            // Form state-space precision matrix: M = P_prior^-1 + H_sub^T * R_sub^-1 * H_sub (D x D)
-            ws.w_mid_inv.copy_from(&ws.w_inv_p);
-            InPlaceGemm::gemm(&mut ws.w_mid_inv, 1.0, &w_ht_r_inv_active, &h_sub_active, 1.0);
+            ws.update.w_mid_inv.copy_from(&ws.update.w_inv_p);
+            InPlaceGemm::gemm(&mut ws.update.w_mid_inv, 1.0, &w_ht_r_inv_active, &h_sub_active, 1.0);
 
-            ws.lu_state_scratch
-                .view_mut((0, 0), (total_dim, total_dim))
-                .copy_from(&ws.w_mid_inv);
-            if InPlaceLUP::factorize(&mut ws.lu_state_scratch, &mut ws.lu_pivots, total_dim).is_err() {
+            ws.solver.lu_state
+                .view_mut((0, 0), (state_dim, state_dim))
+                .copy_from(&ws.update.w_mid_inv);
+            if InPlaceLUP::factorize(&mut ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim).is_err() {
                 return 0.0;
             }
-            InPlaceLUP::solve_vector(&ws.lu_state_scratch, &mut ws.lu_pivots, total_dim, &mut h_r_y);
+            InPlaceLUP::solve_vector(&ws.solver.lu_state, &mut ws.solver.lu_pivots, state_dim, &mut h_r_y);
 
             let mut correction = 0.0;
-            for d in 0..total_dim {
+            for d in 0..state_dim {
                 let r_glob_sum = h_r_y[d];
                 let mut hr_d = 0.0;
                 for r_loc in 0..active_dim {
                     let r_glob = aperture.map_index(r_loc, obs_window);
-                    hr_d += w_ht_r_inv_active[(d, r_loc)] * ws.prior_innovation[r_glob];
+                    hr_d += w_ht_r_inv_active[(d, r_loc)] * ws.caches.prior_innovation[r_glob];
                 }
                 correction += hr_d * r_glob_sum;
             }
@@ -2163,53 +1886,32 @@ impl LightweightKalmanFilter {
             return (sum_y_r_inv_y - correction).max(0.0);
         }
 
+        // Dense path: pack observations & R without mutating `ws.obs.h`
         for r_loc in 0..active_dim {
             let r_glob = aperture.map_index(r_loc, obs_window);
-            ws.transient_obs_scratch[r_loc] = ws.prior_innovation[r_glob];
+            ws.solver.transient_obs[r_loc] = ws.caches.prior_innovation[r_glob];
             for c_loc in 0..active_dim {
                 let c_glob = aperture.map_index(c_loc, obs_window);
-                ws.lu_obs_scratch[(r_loc, c_loc)] = ws.scratch_r[(r_glob, c_glob)];
+                ws.solver.lu_obs[(r_loc, c_loc)] = ws.obs.r[(r_glob, c_glob)];
             }
         }
 
-        let mut k_sub = ws.scratch_k.view_mut((0, 0), (total_dim, active_dim));
+        let mut h_sub_buf = ws.update.w_ht_r_inv.view_mut((0, 0), (state_dim, active_dim));
         for r_loc in 0..active_dim {
             let r_glob = aperture.map_index(r_loc, obs_window);
-            for d in 0..total_dim {
-                k_sub[(d, r_loc)] = ws.scratch_h[(r_glob, d)];
+            for d in 0..state_dim {
+                h_sub_buf[(d, r_loc)] = ws.obs.h[(r_glob, d)];
             }
         }
 
-        // Must NEVER mutate `ws.scratch_h` due to downstream updates
-        for r_loc in 0..active_dim {
-            let r_glob = aperture.map_index(r_loc, obs_window);
-            ws.transient_obs_scratch[r_loc] = ws.prior_innovation[r_glob];
-            for c_loc in 0..active_dim {
-                let c_glob = aperture.map_index(c_loc, obs_window);
-                ws.lu_obs_scratch[(r_loc, c_loc)] = ws.scratch_r[(r_glob, c_glob)];
-            }
-        }
+        let mut p_ht_active = ws.update.k.view_mut((0, 0), (state_dim, active_dim));
+        InPlaceGemm::gemm(&mut p_ht_active, 1.0, &ws.caches.p_prior.view((0, 0), (state_dim, state_dim)), &h_sub_buf, 0.0);
 
-        // Pack sub-rows of H into `ws.w_ht_r_inv` transposed (D x active_dim) as read-only source,
-        // and compute H_sub * P_prior via `ws.w_ht_r_inv`
-        let mut h_sub_buf = ws.w_ht_r_inv.view_mut((0, 0), (total_dim, active_dim));
-        for r_loc in 0..active_dim {
-            let r_glob = aperture.map_index(r_loc, obs_window);
-            for d in 0..total_dim {
-                h_sub_buf[(d, r_loc)] = ws.scratch_h[(r_glob, d)];
-            }
-        }
-
-        // Compute P_prior * H_sub^T (D x active_dim) into `ws.scratch_k`
-        let mut p_ht_active = ws.scratch_k.view_mut((0, 0), (total_dim, active_dim));
-        InPlaceGemm::gemm(&mut p_ht_active, 1.0, &ws.p_prior_cache, &h_sub_buf, 0.0);
-
-        // Assemble innovation covariance: S = H_sub * (P_prior * H_sub^T) + R_sub (active_dim x active_dim)
-        let mut s_active = ws.lu_obs_scratch.view_mut((0, 0), (active_dim, active_dim));
+        let mut s_active = ws.solver.lu_obs.view_mut((0, 0), (active_dim, active_dim));
         for r_loc in 0..active_dim {
             for c_loc in r_loc..active_dim {
                 let mut dot = 0.0;
-                for d in 0..total_dim {
+                for d in 0..state_dim {
                     dot += h_sub_buf[(d, r_loc)] * p_ht_active[(d, c_loc)];
                 }
                 s_active[(r_loc, c_loc)] += dot;
@@ -2217,17 +1919,17 @@ impl LightweightKalmanFilter {
             }
         }
 
-        if InPlaceLUP::factorize(&mut ws.lu_obs_scratch, &mut ws.lu_pivots, active_dim).is_err() {
+        if InPlaceLUP::factorize(&mut ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_dim).is_err() {
             return 0.0;
         }
 
-        let mut v_prime_active = ws.transient_obs_scratch.rows_mut(0, active_dim);
-        InPlaceLUP::solve_vector(&ws.lu_obs_scratch, &mut ws.lu_pivots, active_dim, &mut v_prime_active);
+        let mut v_prime_active = ws.solver.transient_obs.rows_mut(0, active_dim);
+        InPlaceLUP::solve_vector(&ws.solver.lu_obs, &mut ws.solver.lu_pivots, active_dim, &mut v_prime_active);
 
         let mut nis = 0.0;
         for r_loc in 0..active_dim {
             let r_glob = aperture.map_index(r_loc, obs_window);
-            nis += ws.prior_innovation[r_glob] * v_prime_active[r_loc];
+            nis += ws.caches.prior_innovation[r_glob] * v_prime_active[r_loc];
         }
         nis
     }
@@ -2242,8 +1944,8 @@ impl LightweightKalmanFilter {
     ) -> f64 {
         let count = aperture.element_count(obs_window);
         let full_dim = obs_window.measurements.len();
-        let h_full = ws.scratch_h.view((0, 0), (full_dim, ws.scratch_h.ncols()));
-        let mut v_prime_active = ws.transient_obs_scratch.rows_mut(0, full_dim);
+        let h_full = ws.obs.h.view((0, 0), (full_dim, ws.obs.h.ncols()));
+        let mut v_prime_active = ws.solver.transient_obs.rows_mut(0, full_dim);
         v_prime_active.copy_from(&obs_window.measurements.rows(0, full_dim));
         v_prime_active.gemv(-1.0, &h_full, model_x, 1.0);
 

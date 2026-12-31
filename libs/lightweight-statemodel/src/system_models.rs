@@ -676,7 +676,8 @@ impl SurfaceModelSchema {
     fn project_coordinate_shift(
         &self,
         model: &LightweightStateModel,
-        ws: &mut FilterWorkspace,
+        shift_jacobian: &mut DMatrix<f64>,
+        scratch: &mut DMatrix<f64>,
         dt: f64,
         direction_sign: f64,
         x_out: &mut DVector<f64>,
@@ -693,18 +694,18 @@ impl SurfaceModelSchema {
             return Err(FilterError::DimensionMismatch);
         }
 
-        ws.transition_matrix.fill_with_identity();
+        shift_jacobian.fill_with_identity();
         self.populate_spatial_shift_block(
             &model.x,
             dt,
             direction_sign,
             x_out,
-            &mut ws.transition_matrix,
+            shift_jacobian,
         );
 
-        ws.state_dim_scratch.fill(0.0);
-        InPlaceGemm::gemm(&mut ws.state_dim_scratch, 1.0, &ws.transition_matrix, &model.p, 0.0);
-        InPlaceGemm::gemm_bt_sym(p_out, 1.0, &ws.state_dim_scratch, &ws.transition_matrix, 0.0);
+        scratch.fill(0.0);
+        InPlaceGemm::gemm(scratch, 1.0, shift_jacobian, &model.p, 0.0);
+        InPlaceGemm::gemm_bt_sym(p_out, 1.0, scratch, shift_jacobian, 0.0);
 
         Ok(())
     }
@@ -788,8 +789,8 @@ pub trait SystemModel {
         ws: &mut FilterWorkspace,
         _dt: f64,
     ) -> Result<(), FilterError> {
-        ws.alpha_x_eulerian.copy_from(&model.x);
-        ws.alpha_p_eulerian.copy_from(&model.p);
+        ws.frame.x_eulerian.copy_from(&model.x);
+        ws.frame.p_eulerian.copy_from(&model.p);
         Ok(())
     }
 
@@ -964,12 +965,15 @@ impl SystemModel for SurfaceModelSchema {
         ws: &mut FilterWorkspace,
         dt: f64,
     ) -> Result<(), FilterError> {
-        let mut x_buf = std::mem::take(&mut ws.alpha_x_eulerian);
-        let mut p_buf = std::mem::take(&mut ws.alpha_p_eulerian);
-        let res = self.project_coordinate_shift(model, ws, dt, -1.0, &mut x_buf, &mut p_buf);
-        ws.alpha_x_eulerian = x_buf;
-        ws.alpha_p_eulerian = p_buf;
-        res
+        self.project_coordinate_shift(
+            model,
+            &mut ws.frame.shift_jacobian,
+            &mut ws.solver.state_dim_scratch,
+            dt,
+            -1.0,
+            &mut ws.frame.x_eulerian,
+            &mut ws.frame.p_eulerian,
+        )
     }
 
     #[inline]
@@ -981,7 +985,15 @@ impl SystemModel for SurfaceModelSchema {
         x_lag_out: &mut DVector<f64>,
         p_lag_out: &mut DMatrix<f64>,
     ) -> Result<(), FilterError> {
-        self.project_coordinate_shift(model, ws, dt, 1.0, x_lag_out, p_lag_out)
+        self.project_coordinate_shift(
+            model,
+            &mut ws.frame.shift_jacobian,
+            &mut ws.solver.state_dim_scratch,
+            dt,
+            1.0,
+            x_lag_out,
+            p_lag_out,
+        )
     }
 
     #[inline]
@@ -1046,7 +1058,7 @@ impl NonLinearPhysicsModel for SurfaceModelSchema {
         let vy = model.x[vy_idx];
         let total_elements = aperture.element_count(obs_window);
 
-        ws.scratch_h.fill(0.0);
+        ws.obs.h.fill(0.0);
 
         for i in 0..total_elements {
             let xi_shifted = obs_window.coord_x[i] - vx * dt;
@@ -1060,13 +1072,13 @@ impl NonLinearPhysicsModel for SurfaceModelSchema {
             for j in 0..n_spatial {
                 let coeff = self.calculate_basis_coefficient(j, xi_shifted, yi_shifted);
                 h_predicted += model.x[j] * coeff;
-                ws.scratch_h[(i, j)] = coeff;
+                ws.obs.h[(i, j)] = coeff;
             }
 
-            ws.scratch_y[i] = obs_window.measurements[i] - h_predicted;
+            ws.obs.y[i] = obs_window.measurements[i] - h_predicted;
 
-            ws.scratch_h[(i, vx_idx)] = -dt * g_xi;
-            ws.scratch_h[(i, vy_idx)] = -dt * g_yi;
+            ws.obs.h[(i, vx_idx)] = -dt * g_xi;
+            ws.obs.h[(i, vy_idx)] = -dt * g_yi;
         }
         Ok(())
     }
