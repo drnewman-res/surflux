@@ -5,12 +5,13 @@ use chrono::NaiveDateTime;
 use serde::{Serialize, Deserialize};
 
 use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
-use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
-use lightweight_statemodel::observation_models::{ElevationSensorModel, LidarSensorModel};
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::observation_models::{ElevationSensorModel, LidarSensorModel, InsarSensorModel};
 
 use state_array::StateFileSpace;
 use state_array::observations::raster_window::SharedRasterData;
 use state_array::observations::lidar_window::SharedLidarData;
+use state_array::observations::insar_window::SharedInsarData;
 use state_array::array_ops::workers::BlockParallelWorkerPool;
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 
@@ -56,6 +57,91 @@ impl From<CliTimeScale> for TimeScale {
             CliTimeScale::Days => TimeScale::Days,
             CliTimeScale::Weeks => TimeScale::Weeks,
             CliTimeScale::Years => TimeScale::Years,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, Serialize, Deserialize)]
+#[group(required = true, multiple = false)]
+pub struct CreateSourceGroup {
+    /// Path to a GeoTIFF Digital Elevation Model (DEM)
+    #[arg(long)]
+    pub input_raster: Option<PathBuf>,
+
+    /// Path to a `.las` or `.laz` LiDAR point cloud
+    #[arg(long)]
+    pub input_lidar: Option<PathBuf>,
+}
+
+/// Mutually exclusive survey sources allowed for updating an existing state array (`Update`).
+#[derive(Args, Debug, Clone, Serialize, Deserialize)]
+#[group(required = true, multiple = false)]
+pub struct UpdateSourceGroup {
+    /// Path to a GeoTIFF Digital Elevation Model (DEM)
+    #[arg(long)]
+    pub input_raster: Option<PathBuf>,
+
+    /// Path to a `.las` or `.laz` LiDAR point cloud
+    #[arg(long)]
+    pub input_lidar: Option<PathBuf>,
+
+    /// Path to a Line-of-Sight (LOS) displacement GeoTIFF (in meters)
+    #[arg(
+        long,
+        requires_all = ["insar_heading_deg", "insar_incidence_deg", "insar_ref_time"]
+    )]
+    pub input_insar: Option<PathBuf>,
+}
+
+impl UpdateSourceGroup {
+    pub fn from_raster<P: Into<PathBuf>>(path: P) -> Self {
+        Self {
+            input_raster: Some(path.into()),
+            input_lidar: None,
+            input_insar: None,
+        }
+    }
+
+    pub fn from_lidar<P: Into<PathBuf>>(path: P) -> Self {
+        Self {
+            input_raster: None,
+            input_lidar: Some(path.into()),
+            input_insar: None,
+        }
+    }
+
+    pub fn from_insar<P: Into<PathBuf>>(path: P) -> Self {
+        Self {
+            input_raster: None,
+            input_lidar: None,
+            input_insar: Some(path.into()),
+        }
+    }
+}
+
+/// Typed representation of the active update source, eliminating unreachable `None` states.
+pub enum ResolvedUpdateSource<'a> {
+    Raster(&'a Path),
+    Lidar(&'a Path),
+    Insar(&'a Path),
+}
+
+impl UpdateSourceGroup {
+    pub fn resolve(&self) -> Result<ResolvedUpdateSource<'_>, std::io::Error> {
+        match (&self.input_raster, &self.input_lidar, &self.input_insar) {
+            (Some(p), None, None) => Ok(ResolvedUpdateSource::Raster(p.as_path())),
+            (None, Some(p), None) => Ok(ResolvedUpdateSource::Lidar(p.as_path())),
+            
+            (None, None, Some(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "InSAR input data is currently not supported and is under developement."
+            )),
+            //(None, None, Some(p)) => Ok(ResolvedUpdateSource::Insar(p.as_path())),
+
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Exactly one mutually exclusive survey source (--input-raster, --input-lidar, or --input-insar) must be specified.",
+            )),
         }
     }
 }
@@ -125,11 +211,36 @@ pub struct CreateArgs {
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateArgs {
-    #[arg(long, required_unless_present = "input_lidar")]
-    pub input_raster: Option<PathBuf>,
+    #[command(flatten)]
+    pub source: UpdateSourceGroup,
 
-    #[arg(long, required_unless_present = "input_raster")]
-    pub input_lidar: Option<PathBuf>,
+    /// Optional co-registered interferometric coherence GeoTIFF ([0.0, 1.0])
+    #[arg(long, requires = "input_insar")]
+    pub insar_coherence: Option<PathBuf>,
+
+    /// Minimum coherence threshold [0.0, 1.0] below which pixels are masked out
+    #[arg(long, default_value_t = 0.3)]
+    pub insar_coherence_floor: f64,
+
+    /// Constant datum offset (in meters) subtracted from valid displacement pixels
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub insar_datum_offset: f64,
+
+    /// Satellite flight azimuth clockwise from North in degrees (e.g., ~350 Asc, ~190 Desc; 0 for vertical ortho)
+    #[arg(long, allow_negative_numbers = true)]
+    pub insar_heading_deg: Option<f64>,
+
+    /// Radar incidence angle from vertical nadir in degrees (0.0 for pre-decomposed vertical ortho rasters)
+    #[arg(long)]
+    pub insar_incidence_deg: Option<f64>,
+
+    /// Reference/earlier acquisition timestamp (YYYY-MM-DDTHH:MM:SS); secondary epoch uses --survey-time
+    #[arg(long, value_parser = parse_from_str_datetime)]
+    pub insar_ref_time: Option<NaiveDateTime>,
+
+    /// Unmodeled horizontal velocity 1-sigma prior (m / TimeScale) added to R when --translation is disabled
+    #[arg(long, default_value_t = 0.005)]
+    pub insar_unmodeled_horiz_err: f64,
 
     #[arg(long, value_parser = parse_from_str_datetime)]
     pub survey_time: NaiveDateTime,
@@ -167,8 +278,14 @@ pub struct UpdateArgs {
     #[arg(long, default_value_t = 1.0)]
     pub adaptive_c0: f32,
 
-    #[arg(long)]//default_value_t = 3.0)]
+    #[arg(long)]
     pub adaptive_c1: Option<f32>,
+
+    #[arg(long, default_value_t = false)]
+    pub wls_anchored: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub fim_reset: bool,
 
     #[arg(long, default_value_t = 0.05)]
     pub sensor_err_x: f64,
@@ -384,26 +501,90 @@ pub fn execute_update(
         )));
     }
 
-    if let Some(raster_path) = args.input_raster {
-        let raster_wrapper = SharedRasterData::open_geotiff(&raster_path)?;
-        let sensor = ElevationSensorModel::new(args.sensor_err_x, args.sensor_err_y, args.sensor_err_z, args.correlation_length);
+    match args.source.resolve()? {
+        ResolvedUpdateSource::Raster(raster_path) => {
+            let raster_wrapper = SharedRasterData::open_geotiff(raster_path)?;
+            let sensor = ElevationSensorModel::new(
+                args.sensor_err_x,
+                args.sensor_err_y,
+                args.sensor_err_z,
+                args.correlation_length,
+            );
 
-        BlockParallelWorkerPool::process_state_array_grid(
-            state_db, telemetry_db, raster_wrapper, sensor, policy, non_linear_policy, 
-            args.spectral_variance_q, args.velocity_variance_q, 
-            survey_timestamp, 
-            args.search_radius, outer_radius_meters, tracker
-        )?;
-    } else if let Some(lidar_path) = args.input_lidar {
-        let lidar_wrapper = SharedLidarData::open_las(&lidar_path)?;
-        let sensor = LidarSensorModel::new(args.sensor_err_x, args.sensor_err_y, args.sensor_err_z);
+            BlockParallelWorkerPool::process_state_array_grid(
+                state_db, telemetry_db, raster_wrapper, sensor, policy, non_linear_policy,
+                args.spectral_variance_q, args.velocity_variance_q,
+                survey_timestamp,
+                args.search_radius, outer_radius_meters, tracker,
+            )?;
+        }
+        ResolvedUpdateSource::Lidar(lidar_path) => {
+            let lidar_wrapper = SharedLidarData::open_las(lidar_path)?;
+            let sensor = LidarSensorModel::new(
+                args.sensor_err_x,
+                args.sensor_err_y,
+                args.sensor_err_z,
+            );
 
-        BlockParallelWorkerPool::process_state_array_lidar(
-            state_db, telemetry_db, lidar_wrapper, sensor, policy, non_linear_policy, 
-            args.spectral_variance_q, args.velocity_variance_q, 
-            survey_timestamp, 
-            args.search_radius, outer_radius_meters, tracker
-        )?;
+            BlockParallelWorkerPool::process_state_array_lidar(
+                state_db, telemetry_db, lidar_wrapper, sensor, policy, non_linear_policy,
+                args.spectral_variance_q, args.velocity_variance_q,
+                survey_timestamp,
+                args.search_radius, outer_radius_meters, tracker,
+            )?;
+        }
+        ResolvedUpdateSource::Insar(insar_path) => {
+            let schema = state_db.header.extract_order_blueprint();
+            let heading_deg = args.insar_heading_deg.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--insar-heading-deg is required for InSAR updates.")
+            })?;
+            let incidence_deg = args.insar_incidence_deg.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--insar-incidence-deg is required for InSAR updates.")
+            })?;
+            let ref_dt = args.insar_ref_time.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--insar-ref-time is required for InSAR updates.")
+            })?;
+            let ref_timestamp = ref_dt.and_utc().timestamp();
+
+            let unmodeled_horiz = if schema.translation {
+                0.0
+            } else {
+                args.insar_unmodeled_horiz_err
+            };
+
+            let sensor = InsarSensorModel::from_timestamps(
+                heading_deg,
+                incidence_deg,
+                args.sensor_err_z,
+                unmodeled_horiz,
+                args.correlation_length,
+                ref_timestamp,
+                survey_timestamp,
+                schema.time_scale,
+            )
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+            let insar_wrapper = SharedInsarData::open_geotiff(
+                insar_path,
+                args.insar_coherence.as_deref(),
+                args.insar_coherence_floor,
+                args.insar_datum_offset,
+            )?;
+
+            BlockParallelWorkerPool::process_state_array_insar(
+                state_db,
+                telemetry_db,
+                insar_wrapper,
+                sensor,
+                policy,
+                non_linear_policy,
+                args.spectral_variance_q,
+                args.velocity_variance_q,
+                survey_timestamp,
+                args.search_radius,
+                tracker,
+            )?;
+        }
     }
     Ok(())
 }
