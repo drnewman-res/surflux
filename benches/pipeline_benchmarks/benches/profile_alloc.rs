@@ -11,11 +11,11 @@ use chrono::NaiveDateTime;
 use nalgebra::DVector;
 use tempfile::tempdir;
 
-use lightweight_statemodel::lightweight_filter::{
-    EstimationPolicy, FilterWorkspace, LightweightKalmanFilter, NonLinearPolicy,
-};
+use lightweight_statemodel::lightweight_filter::LightweightKalmanFilter;
+use lightweight_statemodel::workspace::FilterWorkspace;
+use lightweight_statemodel::policies::{EstimationPolicy,  NonLinearPolicy};
 use lightweight_statemodel::observation_models::{
-    DualApertureWindow, ElevationSensorModel, LidarSensorModel, ObservationModel,
+    DualApertureWindow, ElevationSensorModel, LidarSensorModel, ObservationModel, InsarSensorModel
 };
 use lightweight_statemodel::state_models::LightweightStateModel;
 use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
@@ -26,7 +26,7 @@ use state_array::StateFileSpace;
 use geomorphic_analysis::{ExportRasterRequest, GeomorphicParameter, ReferenceFrame};
 
 use app_commands::{
-    execute_analysis, execute_create, execute_update, CliTimeScale, CreateArgs, UpdateArgs,
+    execute_analysis, execute_create, execute_update, CliTimeScale, CreateArgs, UpdateArgs, UpdateSourceGroup
 };
 
 #[global_allocator]
@@ -113,6 +113,8 @@ fn main() {
         c0: 25.0,
         c1: Some(250.0),
         init_p_diag: 4.0,
+        wls_anchored: false,
+        fim_reset: false,
     };
 
     let nl_policy = NonLinearPolicy {
@@ -126,6 +128,16 @@ fn main() {
 
     let raster_sensor = ElevationSensorModel::new(0.05, 0.05, 0.10, 10.0);
     let mut raster_ws = raster_sensor.create_model_workspace(obs_count);
+
+    let insar_sensor = InsarSensorModel::new(
+        350.0, // Ascending heading (deg)
+        35.0,  // Incidence angle (deg)
+        0.002, // 2 mm LOS error
+        0.0,   // Horizontal velocity explicitly tracked (schema.translation == true)
+        15.0,  // 15 m SOAR atmospheric correlation length
+        12.0,  // 12-day interferogram baseline
+    );
+    let mut insar_ws = insar_sensor.create_model_workspace(obs_count);
 
     let mut core_window = DualApertureWindow::new_preallocated(obs_count);
 
@@ -147,6 +159,7 @@ fn main() {
             &mut core_window,
             &mut ws,
             &mut lidar_ws,
+            1f64
         );
         let _ = std::hint::black_box(res_lidar);
 
@@ -159,6 +172,7 @@ fn main() {
             &mut core_window,
             &mut ws,
             &mut raster_ws,
+            1f64
         );
         let _ = std::hint::black_box(res_raster);
 
@@ -175,6 +189,19 @@ fn main() {
             0.8,
         );
         let _ = std::hint::black_box(res_iekf);
+
+        let res_insar = LightweightKalmanFilter::update(
+            &mut model,
+            &schema,
+            &insar_sensor,
+            &active_policy,
+            &window,
+            &mut core_window,
+            &mut ws,
+            &mut insar_ws,
+            1f64
+        );
+        let _ = std::hint::black_box(res_insar);
     }
 
     model.x[0] = 5000.0;
@@ -271,6 +298,8 @@ fn main() {
         c0: 1.0,
         c1: None,
         init_p_diag: 10.0,
+        wls_anchored: false,
+        fim_reset: false,
     };
 
     // execute_create
@@ -313,8 +342,14 @@ fn main() {
         nl_space.clone(),
         None,
         UpdateArgs {
-            input_raster: Some(tif_t1),
-            input_lidar: None,
+            source: UpdateSourceGroup::from_raster(tif_t1),
+            insar_coherence: None,
+            insar_coherence_floor: 0.3,
+            insar_datum_offset: 0.0,
+            insar_heading_deg: None,
+            insar_incidence_deg: None,
+            insar_ref_time: None,
+            insar_unmodeled_horiz_err: 0.0,
             survey_time: t1_dt,
             search_radius: 1.5,
             context_radius: Some(2.5),
@@ -328,6 +363,8 @@ fn main() {
             adaptive: true,
             adaptive_c0: 1.0,
             adaptive_c1: None,
+            wls_anchored: false,
+            fim_reset: false,
             sensor_err_x: 0.05,
             sensor_err_y: 0.05,
             sensor_err_z: 0.10,

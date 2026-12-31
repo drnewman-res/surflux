@@ -4,7 +4,7 @@ use chrono::NaiveDateTime;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use tempfile::tempdir;
 
-use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 use state_array::state_io::state_mmap::MemoryMappedStateArray;
@@ -16,7 +16,7 @@ use geomorphic_analysis::{
 
 use app_commands::{
     execute_analysis, execute_create, execute_update, execute_import, execute_export, 
-    CliTimeScale, CreateArgs, UpdateArgs,
+    CliTimeScale, CreateArgs, UpdateArgs, UpdateSourceGroup
 };
 
 fn build_1024_geotiff(path: &std::path::Path, time_offset: f64) {
@@ -47,6 +47,8 @@ fn bench_macro_cli_workflows(c: &mut Criterion) {
         c0: 1.0,
         c1: None,//Some(3.0),
         init_p_diag: 10.0,
+        wls_anchored:false,
+        fim_reset:false,
     };
 
     let nl_policy = NonLinearPolicy {
@@ -152,8 +154,14 @@ fn bench_macro_cli_workflows(c: &mut Criterion) {
 
 
                 let args = UpdateArgs {
-                    input_raster: Some(active_tif),
-                    input_lidar: None,
+                    source: UpdateSourceGroup::from_raster(active_tif),
+                    insar_coherence: None,
+                    insar_coherence_floor: 0.3,
+                    insar_datum_offset: 0.0,
+                    insar_heading_deg: None,
+                    insar_incidence_deg: None,
+                    insar_ref_time: None,
+                    insar_unmodeled_horiz_err: 0.0,
                     survey_time: current_dt,
                     search_radius: 1.5,
                     context_radius: Some(2.5),
@@ -167,6 +175,8 @@ fn bench_macro_cli_workflows(c: &mut Criterion) {
                     adaptive: true,
                     adaptive_c0: 1.0,
                     adaptive_c1: None,//Some(3.0),
+                    wls_anchored: false,
+                    fim_reset: false,
                     sensor_err_x: 0.05,
                     sensor_err_y: 0.05,
                     sensor_err_z: 0.10,
@@ -232,8 +242,14 @@ fn bench_macro_cli_workflows(c: &mut Criterion) {
                 let active_tif = epoch_tifs[step_idx % epoch_tifs.len()].clone();
 
                 let args = UpdateArgs {
-                    input_raster: Some(active_tif),
-                    input_lidar: None,
+                    source: UpdateSourceGroup::from_raster(active_tif),
+                    insar_coherence: None,
+                    insar_coherence_floor: 0.3,
+                    insar_datum_offset: 0.0,
+                    insar_heading_deg: None,
+                    insar_incidence_deg: None,
+                    insar_ref_time: None,
+                    insar_unmodeled_horiz_err: 0.0,
                     survey_time: current_dt,
                     search_radius: 1.5,
                     context_radius: Some(2.5),
@@ -247,6 +263,8 @@ fn bench_macro_cli_workflows(c: &mut Criterion) {
                     adaptive: true,
                     adaptive_c0: 1.0,
                     adaptive_c1: None,//Some(3.0),
+                    wls_anchored: false,
+                    fim_reset: false,
                     sensor_err_x: 0.05,
                     sensor_err_y: 0.05,
                     sensor_err_z: 0.10,
@@ -374,6 +392,8 @@ fn bench_update_domain_scaling(c: &mut Criterion) {
         c0: 1.0,
         c1: None,
         init_p_diag: 10.0,
+        wls_anchored:false,
+        fim_reset:false,
     };
     let nl_policy = NonLinearPolicy {
         max_iterations: 5,
@@ -435,8 +455,14 @@ fn bench_update_domain_scaling(c: &mut Criterion) {
                         .unwrap()
                         .naive_utc();
                     let args = UpdateArgs {
-                        input_raster: Some(tif_t1.clone()),
-                        input_lidar: None,
+                        source: UpdateSourceGroup::from_raster(tif_t1.clone()),
+                        insar_coherence: None,
+                        insar_coherence_floor: 0.3,
+                        insar_datum_offset: 0.0,
+                        insar_heading_deg: None,
+                        insar_incidence_deg: None,
+                        insar_ref_time: None,
+                        insar_unmodeled_horiz_err: 0.0,
                         survey_time: current_dt,
                         search_radius: 1.5,
                         context_radius: Some(2.5),
@@ -450,6 +476,8 @@ fn bench_update_domain_scaling(c: &mut Criterion) {
                         adaptive: true,
                         adaptive_c0: 1.0,
                         adaptive_c1: None,
+                        wls_anchored: false,
+                        fim_reset: false,
                         sensor_err_x: 0.05,
                         sensor_err_y: 0.05,
                         sensor_err_z: 0.10,

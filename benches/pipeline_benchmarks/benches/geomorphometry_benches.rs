@@ -85,7 +85,7 @@ fn select_representative_layers(
 }
 // fn select_representative_layers(
 //     count: usize,
-//     schema: &KinematicSurfaceSchema,
+//     schema: &SurfaceModelSchema,
 // ) -> Vec<GeomorphicParameter> {
 //     let all_compatible: Vec<GeomorphicParameter> = GeomorphicParameter::iter()
 //         .filter(|p| p.capabilities().is_compatible_with_schema(schema))

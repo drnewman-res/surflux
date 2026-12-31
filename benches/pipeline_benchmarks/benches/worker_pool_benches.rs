@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
 use lightweight_statemodel::observation_models::{ElevationSensorModel, LidarSensorModel};
-use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 
 use state_array::state_io::state_mmap::MemoryMappedStateArray;
 use state_array::state_io::telemetry_mmap::MemoryMappedTelemetryArray;

@@ -3,7 +3,9 @@ use criterion::{criterion_group, criterion_main, Criterion, BenchmarkId, Through
 use nalgebra::{DVector};
 use lightweight_statemodel::state_models::LightweightStateModel;
 use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
-use lightweight_statemodel::lightweight_filter::{FilterWorkspace, LightweightKalmanFilter, EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::lightweight_filter::LightweightKalmanFilter;
+use lightweight_statemodel::workspace::FilterWorkspace;
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 use lightweight_statemodel::observation_models::{DualApertureWindow, ObservationModel, ElevationSensorModel};
 
 fn seed_env(state_dim: usize, obs_count: usize) -> (SurfaceModelSchema, LightweightStateModel, FilterWorkspace) {
@@ -62,7 +64,7 @@ fn seed_populated_workspace(
         &schema,
         &window.coord_x,
         &window.coord_y,
-        &mut ws.scratch_h,
+        &mut ws.obs.h,
         obs_count,
     );
     sensor.measurement_covariance(
@@ -71,13 +73,13 @@ fn seed_populated_workspace(
         &window.coord_x,
         &window.coord_y,
         &window.valid_mask,
-        &mut ws.scratch_r,
+        &mut ws.obs.r,
         &mut model_ws,
         obs_count,
     );
 
-    let h_active = ws.scratch_h.view((0, 0), (obs_count, state_dim));
-    let mut y_active = ws.scratch_y.rows_mut(0, obs_count);
+    let h_active = ws.obs.h.view((0, 0), (obs_count, state_dim));
+    let mut y_active = ws.obs.y.rows_mut(0, obs_count);
     y_active.copy_from(&window.measurements.rows(0, obs_count));
     y_active.gemv(-1.0, &h_active, &model.x, 1.0);
 
@@ -174,6 +176,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
     let mut lin_ws = FilterWorkspace::new(12, obs_count);
     let mut lin_core_window = DualApertureWindow::new_preallocated(obs_count);
 
+
     group.bench_function("linear_update_12d", |b| {
         b.iter_batched(
             || base_lin_model.clone(),
@@ -188,6 +191,7 @@ fn bench_linear_vs_iekf_production(c: &mut Criterion) {
                         black_box(&mut lin_core_window),
                         black_box(&mut lin_ws),
                         black_box(&mut model_ws),
+                        black_box(1f64)
                     ),
                 )
                 .expect("Filter update failed during benchmark");
@@ -272,7 +276,7 @@ fn bench_soar_sensitivity_tax(c: &mut Criterion) {
                     black_box(&window.grad_x),
                     black_box(&window.grad_y),
                     black_box(&window.valid_mask),
-                    black_box(&mut ws.scratch_r),
+                    black_box(&mut ws.obs.r),
                     black_box(&mut model_ws),
                     black_box(obs_count),
                 ));
@@ -306,6 +310,7 @@ fn bench_soar_sensitivity_tax(c: &mut Criterion) {
                             black_box(&mut core_window),
                             black_box(&mut ws),
                             black_box(&mut model_ws),
+                            black_box(1f64)
                         )
                         .expect("Correlated update failed"),
                     );
