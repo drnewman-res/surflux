@@ -15,7 +15,7 @@ use lightweight_statemodel::lightweight_filter::LightweightKalmanFilter;
 use lightweight_statemodel::workspace::FilterWorkspace;
 use lightweight_statemodel::policies::{EstimationPolicy,  NonLinearPolicy};
 use lightweight_statemodel::observation_models::{
-    DualApertureWindow, ElevationSensorModel, LidarSensorModel, ObservationModel, InsarSensorModel
+    DualApertureWindow, ElevationSensorModel, LidarSensorModel, ObservationModel//, InsarSensorModel
 };
 use lightweight_statemodel::state_models::LightweightStateModel;
 use lightweight_statemodel::system_models::{SurfaceModelSchema, TimeScale};
@@ -129,15 +129,15 @@ fn main() {
     let raster_sensor = ElevationSensorModel::new(0.05, 0.05, 0.10, 10.0);
     let mut raster_ws = raster_sensor.create_model_workspace(obs_count);
 
-    let insar_sensor = InsarSensorModel::new(
-        350.0, // Ascending heading (deg)
-        35.0,  // Incidence angle (deg)
-        0.002, // 2 mm LOS error
-        0.0,   // Horizontal velocity explicitly tracked (schema.translation == true)
-        15.0,  // 15 m SOAR atmospheric correlation length
-        12.0,  // 12-day interferogram baseline
-    );
-    let mut insar_ws = insar_sensor.create_model_workspace(obs_count);
+    // let insar_sensor = InsarSensorModel::new(
+    //     350.0, // Ascending heading (deg)
+    //     35.0,  // Incidence angle (deg)
+    //     0.002, // 2 mm LOS error
+    //     0.0,   // Horizontal velocity explicitly tracked (schema.translation == true)
+    //     15.0,  // 15 m SOAR atmospheric correlation length
+    //     12.0,  // 12-day interferogram baseline
+    // );
+    // let mut insar_ws = insar_sensor.create_model_workspace(obs_count);
 
     let mut core_window = DualApertureWindow::new_preallocated(obs_count);
 
@@ -190,18 +190,18 @@ fn main() {
         );
         let _ = std::hint::black_box(res_iekf);
 
-        let res_insar = LightweightKalmanFilter::update(
-            &mut model,
-            &schema,
-            &insar_sensor,
-            &active_policy,
-            &window,
-            &mut core_window,
-            &mut ws,
-            &mut insar_ws,
-            1f64
-        );
-        let _ = std::hint::black_box(res_insar);
+        // let res_insar = LightweightKalmanFilter::update(
+        //     &mut model,
+        //     &schema,
+        //     &insar_sensor,
+        //     &active_policy,
+        //     &window,
+        //     &mut core_window,
+        //     &mut ws,
+        //     &mut insar_ws,
+        //     1f64
+        // );
+        // let _ = std::hint::black_box(res_insar);
     }
 
     model.x[0] = 5000.0;
