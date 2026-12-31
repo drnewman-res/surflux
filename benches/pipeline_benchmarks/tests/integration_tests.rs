@@ -5,10 +5,10 @@ use ndarray::Array2;
 
 use app_commands::{
     execute_analysis, execute_create, execute_export, execute_import, execute_update,
-    CliTimeScale, CreateArgs, UpdateArgs,
+    CliTimeScale, CreateArgs, UpdateArgs, UpdateSourceGroup
 };
 use geomorphic_analysis::{ExportRasterRequest, GeomorphicParameter, ReferenceFrame};
-use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 use state_array::StateFileSpace;
 
@@ -85,8 +85,14 @@ fn test_end_to_end_cli_workflow() {
         space.clone(),
         None,
         UpdateArgs {
-            input_raster: Some(dem_t1),
-            input_lidar: None,
+            source: UpdateSourceGroup::from_raster(dem_t1),
+            insar_coherence: None,
+            insar_coherence_floor: 0.3,
+            insar_datum_offset: 0.0,
+            insar_heading_deg: None,
+            insar_incidence_deg: None,
+            insar_ref_time: None,
+            insar_unmodeled_horiz_err: 0.0,
             survey_time: t1,
             search_radius: 1.5,
             context_radius: Some(2.5),
@@ -100,6 +106,8 @@ fn test_end_to_end_cli_workflow() {
             adaptive: true,
             adaptive_c0: 1.0,
             adaptive_c1: None,
+            wls_anchored: false,
+            fim_reset: false,
             sensor_err_x: 0.05,
             sensor_err_y: 0.05,
             sensor_err_z: 0.10,
