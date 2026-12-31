@@ -4,7 +4,7 @@ use strum::IntoEnumIterator;
 use state_array::array_ops::tracker::ArrayProcessingTracker;
 use state_array::state_io::state_mmap::MemoryMappedStateArray;
 use state_array::StateFileSpace; 
-use lightweight_statemodel::lightweight_filter::{EstimationPolicy, NonLinearPolicy};
+use lightweight_statemodel::policies::{EstimationPolicy, NonLinearPolicy};
 use state_array_codecs::DataFormat;
 
 use app_commands::{
@@ -99,6 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
                 c0: u_args.adaptive_c0 as f64,
                 c1: u_args.adaptive_c1.map(|val| val as f64),
                 init_p_diag: existing_db.header.init_p_diag as f64,
+                wls_anchored: u_args.wls_anchored,
+                fim_reset: u_args.fim_reset,
             };
             let non_linear_policy = NonLinearPolicy { 
                 max_iterations: u_args.max_iter, 
