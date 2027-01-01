@@ -216,14 +216,13 @@ fn bench_rayon_strong_scaling(c: &mut Criterion) {
     let mut thread_counts = vec![1, 2, 4, 8, 16, 24, 32];
     thread_counts.retain(|&t| t < max_threads);
     thread_counts.push(max_threads);
+    let mut sim_timestamp = 1719244800i64;
 
     for threads in thread_counts {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .expect("Failed to build scoped Rayon pool");
-
-        let mut sim_timestamp = 1719244800i64;
 
         group.bench_with_input(
             BenchmarkId::new("raster_threads", threads),
